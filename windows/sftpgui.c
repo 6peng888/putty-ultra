@@ -231,6 +231,10 @@ struct SgPane {
     int sort_col;
     bool sort_desc;
 
+    /* Set by a refresh so that the next refill can put the list back
+     * where it was scrolled, instead of jumping back to the top. */
+    bool keep_place;
+
     /* The path box is an editable combo box with a drop-down history of
      * places worth jumping to (see sg_local_combo_build and
      * sg_remote_combo_build). 'edit' is the combo's real edit control,
@@ -1478,11 +1482,53 @@ static void sg_sort_column(SftpGui *g, HWND lv, int col)
     sg_update_transfer_buttons(g);     /* refilling drops the selection */
 }
 
+/* Put row 'top' back at the top of the view, as far as the list's
+ * scroll range allows. Called after a refill has rebuilt the rows. */
+static void sg_lv_restore_top(HWND lv, int top)
+{
+    RECT ir, ir_cur;
+    int count = (int)SendMessageW(lv, LVM_GETITEMCOUNT, 0, 0);
+    int cur;
+
+    if (top <= 0 || count <= 0)
+        return;
+    if (top >= count)
+        top = count - 1;
+
+    /*
+     * Make the row visible first, then measure how far it is from the
+     * first visible row and scroll by exactly that many pixels. Using
+     * the current top row as the reference keeps the header height out
+     * of the calculation.
+     */
+    SendMessageW(lv, LVM_ENSUREVISIBLE, (WPARAM)top, FALSE);
+    cur = (int)SendMessageW(lv, LVM_GETTOPINDEX, 0, 0);
+    if (cur < 0 || cur == top)
+        return;
+
+    ir.left = LVIR_BOUNDS;
+    if (!SendMessageW(lv, LVM_GETITEMRECT, (WPARAM)top, (LPARAM)&ir))
+        return;
+    ir_cur.left = LVIR_BOUNDS;
+    if (!SendMessageW(lv, LVM_GETITEMRECT, (WPARAM)cur, (LPARAM)&ir_cur))
+        return;
+    SendMessageW(lv, LVM_SCROLL, 0, ir.top - ir_cur.top);
+}
+
 static void sg_lv_fill(struct SgPane *p, struct SgEntry *ents, int n)
 {
     HWND lv = p->list;
     LVITEMW item;
     char sizebuf[32], timebuf[32];
+    int top = 0;
+
+    /* A refresh asks to end up where the user was, so remember the top
+     * row before the old items go away. Navigation and filtering leave
+     * keep_place clear, and so still start at the top. */
+    if (p->keep_place) {
+        top = (int)SendMessageW(lv, LVM_GETTOPINDEX, 0, 0);
+        p->keep_place = false;
+    }
 
     /*
      * Put the entries into the pane's current sort order. Sorting the
@@ -1546,6 +1592,7 @@ static void sg_lv_fill(struct SgPane *p, struct SgEntry *ents, int n)
     }
 
     SendMessageW(lv, WM_SETREDRAW, TRUE, 0);
+    sg_lv_restore_top(lv, top);
     InvalidateRect(lv, NULL, TRUE);
     sg_sort_arrows(p);
 }
@@ -2347,6 +2394,7 @@ static void sg_local_refresh(SftpGui *g)
         return;
     }
     sg_set_text(g->lcl.path, g->lcl.cwd);
+    g->lcl.keep_place = true;
     sg_pane_set_all(g, &g->lcl, ents, n);
 }
 
@@ -2383,6 +2431,7 @@ static void sg_local_goto(SftpGui *g, const char *path)
     sfree(g->lcl.cwd);
     g->lcl.cwd = abs;
     sg_set_text(g->lcl.path, abs);
+    g->lcl.keep_place = false;      /* a new directory starts at the top */
     sg_pane_set_all(g, &g->lcl, ents, n);
 }
 
@@ -2449,6 +2498,10 @@ static void sg_remote_refresh(SftpGui *g)
     if (g->pend != SG_P_NONE)
         return;                        /* busy; a later event will retry */
 
+    /* This is a refresh of the directory already shown, so the list
+     * should stay at the row the user was looking at. */
+    g->rmt.keep_place = true;
+
     sg_entries_free(g->rents, g->nrents);
     g->rents = NULL;
     g->nrents = g->rents_size = 0;
@@ -2479,6 +2532,7 @@ static void sg_remote_goto(SftpGui *g, const char *path)
         sfree(g->target_path);
         g->target_path = dupstr(path);
         sg_scp_goto(g, path);
+        g->rmt.keep_place = false;  /* a new directory starts at the top */
         return;
     }
 
@@ -3744,6 +3798,9 @@ static void sg_handle_packet(SftpGui *g, struct sftp_packet *pktin)
         sfree(g->rmt.cwd);
         g->rmt.cwd = path;
         sg_remote_refresh(g);
+        /* This refresh is the landing of a navigation, not a reload of
+         * the directory the user was already looking at. */
+        g->rmt.keep_place = false;
         break;
       }
 
