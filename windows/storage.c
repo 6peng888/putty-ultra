@@ -511,6 +511,164 @@ void close_settings_w(settings_w *handle)
     sfree(handle);
 }
 
+/*
+ * Update a subset of a saved session's `keyword=value' lines, leaving
+ * every other line in the file untouched. This is used by the session
+ * password editor, which only wants to change UserName and Password
+ * without rewriting all the session's other settings.
+ *
+ * Returns NULL on success, or a dynamically allocated error message.
+ * The value for the key "Password" may be either plaintext (which we
+ * encrypt if possible) or an already encrypted value.
+ */
+char *update_session_settings(const char *sessionname,
+                              const char *const *keys,
+                              const char *const *values, int nkeys)
+{
+    char *errmsg = NULL;
+    char *path = session_name_to_path(sessionname, &errmsg);
+    strbuf *oldbody = strbuf_new();
+    strbuf *newbody = strbuf_new();
+    int i;
+
+    if (!path) {
+        /* session_name_to_path filled in errmsg */
+        goto out;
+    }
+
+    if (path_is_dir(path)) {
+        errmsg = dupprintf("Unable to save session \"%s\":\n"
+                           "a folder of that name already exists",
+                           sessionname);
+        goto out;
+    }
+
+    /* Read the existing body, if there is one. */
+    {
+        HANDLE f = CreateFile(path, GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE |
+                              FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            char buf[4096];
+            DWORD len;
+            while (ReadFile(f, buf, sizeof(buf), &len, NULL) && len > 0)
+                put_data(oldbody, buf, len);
+            CloseHandle(f);
+        } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+            errmsg = dupprintf("Unable to read session \"%s\":\n%s\n%s",
+                               sessionname, path,
+                               win_strerror(GetLastError()));
+            goto out;
+        }
+    }
+
+    /* Copy every line whose key we are not replacing. */
+    {
+        const char *p = oldbody->s, *end = oldbody->s + oldbody->len;
+
+        while (p < end) {
+            const char *nl = memchr(p, '\n', end - p);
+            size_t len = nl ? (size_t)(nl - p) + 1 : (size_t)(end - p);
+            size_t linelen = len;
+            bool replace = false;
+
+            while (linelen > 0 &&
+                   (p[linelen-1] == '\n' || p[linelen-1] == '\r'))
+                linelen--;
+
+            {
+                const char *eq = memchr(p, '=', linelen);
+                if (eq) {
+                    size_t keylen = eq - p;
+
+                    for (i = 0; i < nkeys; i++) {
+                        if (strlen(keys[i]) == keylen &&
+                            !memcmp(p, keys[i], keylen)) {
+                            replace = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!replace)
+                put_data(newbody, p, len);
+
+            if (!nl)
+                break;
+            p += len;
+        }
+    }
+
+    /* Make sure the existing tail is line-terminated, then append. */
+    if (newbody->len > 0 && newbody->s[newbody->len - 1] != '\n')
+        put_byte(newbody, '\n');
+
+    for (i = 0; i < nkeys; i++) {
+        const char *value = values[i] ? values[i] : "";
+        char *encrypted = NULL;
+
+        if (!strcmp(keys[i], "Password") && *value &&
+            !local_secret_is_encrypted(value)) {
+            encrypted = local_secret_encrypt(value);
+            if (encrypted)
+                value = encrypted;
+        }
+
+        put_setting_line(newbody, keys[i], value);
+
+        if (encrypted)
+            burnstr(encrypted);
+    }
+
+    if (!create_parent_dirs(path)) {
+        char *dir = dupstr(path);
+        *strrchr(dir, '\\') = '\0';
+        errmsg = dupprintf("Unable to create the folder for session \"%s\":\n"
+                           "%s\n%s", sessionname, dir,
+                           win_strerror(GetLastError()));
+        sfree(dir);
+        goto out;
+    }
+
+    /* Write to a temporary file and rename it into place, as in
+     * close_settings_w(), so an interrupted write can't damage the
+     * session. */
+    {
+        char *tmp = appdata_subpath(SESSIONS_TEMPFILE);
+        bool ok = false;
+
+        if (tmp) {
+            HANDLE f = CreateFile(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, NULL);
+            if (f != INVALID_HANDLE_VALUE) {
+                DWORD written = 0;
+                ok = WriteFile(f, newbody->s, newbody->len,
+                               &written, NULL) &&
+                    written == newbody->len;
+                CloseHandle(f);
+                if (ok)
+                    ok = MoveFileEx(tmp, path, MOVEFILE_REPLACE_EXISTING);
+                if (!ok)
+                    DeleteFile(tmp);
+            }
+            sfree(tmp);
+        }
+
+        if (!ok)
+            errmsg = dupprintf("Unable to save session \"%s\":\n%s\n%s",
+                               sessionname, path,
+                               win_strerror(GetLastError()));
+    }
+
+  out:
+    strbuf_free(oldbody);
+    strbuf_free(newbody);
+    sfree(path);
+    return errmsg;
+}
+
 struct settings_r {
     char *body;                        /* contents of the session file */
 };

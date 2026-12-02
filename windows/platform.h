@@ -820,6 +820,17 @@ char *local_secret_encrypt(const char *plaintext);
 char *local_secret_decrypt(const char *stored);
 
 /*
+ * Update selected `keyword=value' lines in a saved session, leaving all
+ * other lines in the file untouched. Used by the standalone session
+ * password editor. Returns NULL on success, or a dynamically allocated
+ * error message.
+ */
+char *update_session_settings(const char *sessionname,
+                              const char *const *keys,
+                              const char *const *values, int nkeys);
+
+
+/*
  * Windows clipboard-UI wording.
  */
 #define CLIPNAME_IMPLICIT "Last selected text"

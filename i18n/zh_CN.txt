@@ -385,6 +385,7 @@ Login details=登录信息
 Auto-login username=自动登录用户名
 Use system username (%s)=使用系统用户名（%s）
 When username is not specified:=未指定用户名时：
+Show password=显示密码
 Terminal details=终端信息
 Terminal-type string=终端类型字符串
 Terminal speeds=终端速率
@@ -601,3 +602,18 @@ Extended ASCII Character set:=扩展 ASCII 字符集：
 ITS=ITS
 WAITS=WAITS
 Terminal scrolling=终端滚动
+
+# ===== 会话密码查看/编辑工具 =====
+PuTTY Session Passwords=PuTTY 会话密码
+Select a saved session on the left.=请从左侧选择一个已保存的会话。
+Editing: %s=正在编辑：%s
+Saved.=已保存。
+Unsaved changes.=有未保存的修改。
+No changes to save.=没有需要保存的修改。
+Cannot decrypt this password. It is shown as stored; saving without editing it will leave it unchanged.=无法解密此密码，当前显示的是存储值；若不修改直接保存，将保持原样。
+Discard unsaved changes?=放弃未保存的修改吗？
+Save failed=保存失败
+Close=关闭
+Only the username and password are changed; all other settings are left alone.=只修改用户名和密码，其他会话设置保持不变。
+Error=错误
+Fatal error=致命错误

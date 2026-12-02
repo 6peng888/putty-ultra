@@ -177,6 +177,18 @@ target_link_libraries(puttygen
 set_target_properties(puttygen PROPERTIES WIN32_EXECUTABLE ON)
 installed_program(puttygen)
 
+# A small GUI utility to view and edit the username and password saved
+# in a session. It reads the same session files and local secret key as
+# putty.exe, and rewrites only the UserName and Password lines.
+add_executable(putty-password
+  password-viewer.c
+  password-viewer.rc
+  no-jump-list.c)
+target_link_libraries(putty-password
+  settings utils comctl32
+  ${platform_libraries})
+set_target_properties(putty-password PROPERTIES WIN32_EXECUTABLE ON)
+
 if(HAVE_CONPTY)
   add_executable(pterm
     window.c
