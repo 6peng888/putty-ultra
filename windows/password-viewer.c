@@ -24,7 +24,6 @@
 #include "i18n.h"
 
 #include <commctrl.h>
-#include <shlobj.h>
 
 #define PWCLASS L"PuTTYSessionPasswords"
 
@@ -187,25 +186,6 @@ static HFONT make_font(void)
 }
 
 /*
- * Find %APPDATA% the same way storage.c does, so the key file is found
- * even when the environment variable is missing.
- */
-static char *appdata_dir(void)
-{
-    char path[MAX_PATH];
-    DWORD len = GetEnvironmentVariableA("APPDATA", path, lenof(path));
-
-    if (len > 0 && len < lenof(path))
-        return dupstr(path);
-
-    if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_APPDATA, NULL,
-                                   SHGFP_TYPE_CURRENT, path)))
-        return dupstr(path);
-
-    return NULL;
-}
-
-/*
  * Check that a local secret key file is present and looks usable,
  * before asking local_secret_decrypt() to load it. That function would
  * generate a fresh key file if none existed, which a read-only viewer
@@ -213,16 +193,12 @@ static char *appdata_dir(void)
  */
 static bool secret_key_available(void)
 {
-    char *dir = appdata_dir();
-    char *path;
+    char *path = local_secret_key_path();
     FILE *fp;
     bool ok = false;
 
-    if (!dir)
+    if (!path)
         return false;
-
-    path = dupcat(dir, "\\PuTTY\\local_secret.key");
-    sfree(dir);
 
     fp = fopen(path, "rb");
     sfree(path);

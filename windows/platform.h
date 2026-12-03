@@ -801,9 +801,14 @@ char *get_jumplist_registry_entries(void);
  * these live in storage.c.
  *
  * init_local_secret_key() loads the key from
- * %APPDATA%\PuTTY\local_secret.key, generating a fresh 32-byte key if
- * the file doesn't exist yet. It returns false if no key could be made
- * available (in which case passwords are stored in plaintext).
+ * ~/.putty/local_secret.key (that is, %USERPROFILE%\.putty on Windows),
+ * generating a fresh 32-byte key if the file doesn't exist yet. It
+ * returns false if no key could be made available (in which case
+ * passwords are stored in plaintext).
+ *
+ * local_secret_key_path() returns the full path of that key file in a
+ * newly allocated string, whether or not the file exists yet, so that
+ * read-only callers can check for it without creating it.
  *
  * local_secret_encrypt() returns a newly allocated encrypted form of a
  * password, or NULL if the key isn't available.
@@ -815,6 +820,7 @@ char *get_jumplist_registry_entries(void);
  * burnstr() when finished.
  */
 bool init_local_secret_key(void);
+char *local_secret_key_path(void);
 bool local_secret_is_encrypted(const char *value);
 char *local_secret_encrypt(const char *plaintext);
 char *local_secret_decrypt(const char *stored);

@@ -17,6 +17,9 @@
 #ifndef CSIDL_LOCAL_APPDATA
 #define CSIDL_LOCAL_APPDATA 0x001c
 #endif
+#ifndef CSIDL_PROFILE
+#define CSIDL_PROFILE 0x0028
+#endif
 
 static const char *const reg_jumplist_key = PUTTY_REG_POS "\\Jumplist";
 static const char *const reg_jumplist_value = "Recent sessions";
@@ -56,9 +59,13 @@ DECL_WINDOWS_FUNCTION(static, HRESULT, SHGetFolderPathA,
 
 /*
  * The local secret key used to encrypt saved passwords; see the long
- * comment at the end of this file.
+ * comment at the end of this file. It deliberately lives in ~/.putty
+ * rather than in %APPDATA%\PuTTY alongside the sessions: the latter
+ * directory is easy to copy wholesale to another machine, and the key
+ * must not be copied with it.
  */
-#define SECRET_KEY_SUBPATH  "PuTTY\\local_secret.key"
+#define SECRET_KEY_SUBDIR   ".putty"
+#define SECRET_KEY_FILENAME "local_secret.key"
 #define SECRET_KEY_BYTES    32
 #define PASSWORD_PREFIX     "AES1:"
 #define PASSWORD_PREFIX_LEN (sizeof(PASSWORD_PREFIX) - 1)
@@ -114,6 +121,64 @@ static char *appdata_subpath(const char *subpath)
     if (!dir)
         return NULL;
     return dupcat(dir, "\\", subpath);
+}
+
+/*
+ * Find the user's home directory, which is where the local secret key
+ * lives (in ~/.putty/), as opposed to %APPDATA% where the sessions
+ * live. %USERPROFILE% is the usual definition of `~' on Windows; fall
+ * back to the shell's idea of the profile directory.
+ */
+static const char *home_dir(void)
+{
+    static bool tried = false;
+    static char *cached = NULL;
+
+    if (!tried) {
+        char path[MAX_PATH + 1];
+        DWORD len;
+
+        tried = true;
+
+        len = GetEnvironmentVariable("USERPROFILE", path, lenof(path));
+        if (len > 0 && len < lenof(path))
+            return cached = dupstr(path);
+
+        if (!tried_shgetfolderpath) {
+            shell32_module = load_system32_dll("shell32.dll");
+            GET_WINDOWS_FUNCTION(shell32_module, SHGetFolderPathA);
+            tried_shgetfolderpath = true;
+        }
+        if (p_SHGetFolderPathA &&
+            SUCCEEDED(p_SHGetFolderPathA(NULL, CSIDL_PROFILE, NULL,
+                                         SHGFP_TYPE_CURRENT, path)))
+            cached = dupstr(path);
+    }
+
+    return cached;
+}
+
+/* Return ~/.putty, or NULL. */
+static char *secret_key_dir(void)
+{
+    const char *dir = home_dir();
+    if (!dir)
+        return NULL;
+    return dupcat(dir, "\\", SECRET_KEY_SUBDIR);
+}
+
+/* Return ~/.putty/local_secret.key, or NULL. */
+char *local_secret_key_path(void)
+{
+    char *dir = secret_key_dir();
+    char *path;
+
+    if (!dir)
+        return NULL;
+
+    path = dupcat(dir, "\\", SECRET_KEY_FILENAME);
+    sfree(dir);
+    return path;
 }
 
 static bool path_is_dir(const char *path)
@@ -2136,7 +2201,7 @@ void cleanup_all(void)
          * encrypted with it gone, it has no further use, and leaving it
          * behind would be a lingering secret.
          */
-        path = appdata_subpath(SECRET_KEY_SUBPATH);
+        path = local_secret_key_path();
         if (path) {
             DeleteFile(path);
             sfree(path);
@@ -2192,10 +2257,14 @@ void cleanup_all(void)
  * so that anyone who can read the session file can't simply read the
  * password out of it. The key used for that lives in
  *
- *     %APPDATA%\PuTTY\local_secret.key
+ *     %USERPROFILE%\.putty\local_secret.key
  *
- * and is 32 random bytes, generated the first time PuTTY needs it
- * (normally at startup, or the first time a password is saved).
+ * (that is, ~/.putty/local_secret.key), deliberately *not* in
+ * %APPDATA%\PuTTY with the sessions: that directory is easy to copy
+ * wholesale to another machine, and the key must not be copied with
+ * it. The file is 32 random bytes, generated the first time PuTTY
+ * needs it (normally at startup, or the first time a password is
+ * saved).
  *
  * Passwords are encrypted with AES-256 in CBC mode, with a fresh
  * random IV for each one. The stored value is
@@ -2363,7 +2432,7 @@ static unsigned char secret_key[SECRET_KEY_BYTES];
 
 static bool read_secret_key_file(void)
 {
-    char *path = appdata_subpath(SECRET_KEY_SUBPATH);
+    char *path = local_secret_key_path();
     bool ok = false;
 
     if (path) {
@@ -2384,12 +2453,12 @@ static bool read_secret_key_file(void)
 
 static bool write_secret_key_file(const unsigned char *key)
 {
-    char *path = appdata_subpath(SECRET_KEY_SUBPATH);
+    char *path = local_secret_key_path();
     char *tmp = path ? dupcat(path, ".tmp") : NULL;
     bool ok = false;
 
     if (path && tmp) {
-        char *dir = appdata_subpath("PuTTY");
+        char *dir = secret_key_dir();
         if (dir) {
             create_dir_tree(dir);
             sfree(dir);
