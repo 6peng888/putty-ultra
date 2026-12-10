@@ -250,6 +250,15 @@ static int g_tab_drag_idx = -1;         /* index of the tab being dragged */
 static POINT g_tab_drag_start;          /* where the button went down */
 
 /*
+ * True while the left button is held down on the "+" at the end of the
+ * strip. The menu it opens is shown when the button comes back up
+ * (rather than on the press), because a menu which appears while the
+ * button is still down would take the release as a click on whichever
+ * item happened to land under the pointer.
+ */
+static bool g_plus_pressed = false;
+
+/*
  * Full screen is a property of the frame, because the frame is the
  * window that owns the title bar, the borders and the on-screen
  * geometry; the terminal children simply fill it. Every tab therefore
@@ -2205,6 +2214,44 @@ static void frame_build_saved_menu(void)
 }
 
 /*
+ * Pop up the saved-session menu, hanging from the bottom left corner of
+ * the "+" on the tab strip, the same menu the title bar's "Saved
+ * Sessions" item offers. The "+" uses this on a left click, as a quick
+ * way to open another session without going through the configuration
+ * box.
+ */
+static void frame_popup_saved_menu(HWND owner)
+{
+    POINT pt;
+    UINT cmd;
+
+    frame_build_saved_menu();
+    if (!frame_savedsess_menu)
+        return;
+
+    {
+        WinGuiSeat *w = frame_current_seat();
+        if (w)
+            show_mouseptr(w, true);    /* the menu needs a pointer */
+    }
+
+    if (g_plusrect.right > g_plusrect.left &&
+        g_plusrect.bottom > g_plusrect.top) {
+        pt.x = g_plusrect.left;
+        pt.y = g_plusrect.bottom;
+        ClientToScreen(owner, &pt);
+    } else {
+        GetCursorPos(&pt);
+    }
+
+    cmd = TrackPopupMenu(frame_savedsess_menu,
+                         TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                         pt.x, pt.y, 0, owner, NULL);
+    if (cmd)
+        SendMessage(owner, WM_SYSCOMMAND, cmd, 0);
+}
+
+/*
  * Draw a line through the middle of the part of `trtext' that a tab
  * label actually occupies, to mark a tab whose session has ended. The
  * extent is measured with the same flags as the real DrawTextW call, so
@@ -2743,7 +2790,14 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
 
         if (my < tab_strip_height()) {
             if (PtInRect(&g_plusrect, mpt(mx, my))) {
-                open_new_session_dialog();
+                /*
+                 * The "+" opens the list of saved sessions on a left
+                 * click, and the "new session" box on a right click.
+                 * The menu is held back until the button is released
+                 * (see WM_LBUTTONUP); the click is armed here.
+                 */
+                g_plus_pressed = true;
+                SetCapture(hwnd);
                 return 0;
             }
             for (int i = 0; i < g_tabcount; i++) {
@@ -2814,6 +2868,24 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
       }
 
       case WM_LBUTTONUP:
+        if (g_plus_pressed) {
+            /*
+             * The "+" was pressed. Now that the button is up, open the
+             * saved-session menu - unless the pointer has been dragged
+             * away from the button, in which case the press was a
+             * mistake and nothing should happen.
+             */
+            bool onplus = PtInRect(&g_plusrect,
+                                   mpt((int)(short)LOWORD(lParam),
+                                       (int)(short)HIWORD(lParam)));
+
+            g_plus_pressed = false;
+            if (GetCapture() == hwnd)
+                ReleaseCapture();
+            if (onplus)
+                frame_popup_saved_menu(hwnd);
+            return 0;
+        }
         if (g_tab_dragging) {
             /*
              * End of a drag. The tab has already been dropped where the
@@ -2847,6 +2919,18 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
          */
         if (my >= tab_strip_height())
             return DefWindowProcW(hwnd, message, wParam, lParam);
+
+        /*
+         * Right-clicking the "+" opens the configuration box for a new
+         * session, which is the deliberate, one-step-at-a-time way to
+         * start one; the left click is the shortcut to the list of
+         * sessions that already exist.
+         */
+        if (PtInRect(&g_plusrect, mpt(mx, my))) {
+            open_new_session_dialog();
+            return 0;
+        }
+
         if (tab_active < 0 || !frame_tab_menu)
             return 0;
 
@@ -2883,6 +2967,7 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         g_tab_dragging = false;
         g_tab_drag_moved = false;
         g_tab_drag_idx = -1;
+        g_plus_pressed = false;
         InvalidateRect(hwnd, NULL, false);
         break;
 
