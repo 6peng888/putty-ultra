@@ -881,6 +881,7 @@ extern const struct BackendVtable conpty_backend;
 
 /* Functions that parametrise window.c between PuTTY and pterm */
 void gui_term_process_cmdline(Conf *conf, char *cmdline);
+/* Returns NULL if the configuration names a protocol no backend provides. */
 const struct BackendVtable *backend_vt_from_conf(Conf *conf);
 const wchar_t *get_app_user_model_id(void);
 /* And functions in window.c that those files call back to */

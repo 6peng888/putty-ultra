@@ -164,17 +164,14 @@ const struct BackendVtable *backend_vt_from_conf(Conf *conf)
     /*
      * Select protocol. This is farmed out into a table in a
      * separate file to enable an ssh-free variant.
+     *
+     * A protocol number with no backend behind it can only come from a
+     * corrupt configuration (the configuration box offers nothing else,
+     * and a saved session's protocol is looked up by name), so it is
+     * reported by the caller as a failure to start this one session,
+     * rather than being a reason to bring the whole program down.
      */
-    const struct BackendVtable *vt = backend_vt_from_proto(
-        conf_get_int(conf, CONF_protocol));
-    if (!vt) {
-        char *str = dupprintf("%s Internal Error", appname);
-        MessageBox(NULL, "Unsupported protocol number found",
-                   str, MB_OK | MB_ICONEXCLAMATION);
-        sfree(str);
-        cleanup_exit(1);
-    }
-    return vt;
+    return backend_vt_from_proto(conf_get_int(conf, CONF_protocol));
 }
 
 const wchar_t *get_app_user_model_id(void)

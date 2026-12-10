@@ -408,10 +408,34 @@ static const SeatVtable win_seat_vt = {
 };
 
 /*
+ * Put a failure to open this session's connection in front of the user.
+ * `error' describes it, and the session's own destination names the
+ * connection in the message.
+ */
+static void show_connection_error(WinGuiSeat *wgs, const char *error)
+{
+    char *str = dupprintf("%s Error", appname);
+    char *msg;
+
+    if (cmdline_tooltype & TOOLTYPE_NONNETWORK) {
+        /* Special case for pterm. */
+        msg = dupprintf("Unable to open terminal:\n%s", error);
+    } else {
+        msg = dupprintf("Unable to open connection to\n%s\n%s",
+                        conf_dest(wgs->conf), error);
+    }
+    MessageBox(tab_frame_hwnd ? tab_frame_hwnd : NULL, msg, str,
+               MB_ICONERROR | MB_OK);
+    sfree(str);
+    sfree(msg);
+}
+
+/*
  * Start this session's backend. Returns false if the connection could
  * not even be opened (a network-layer error reported synchronously by
- * backend_init, such as a jump host that refuses to reach the target).
- * In that case wgs->backend is left NULL and the caller must treat the
+ * backend_init, such as a jump host that refuses to reach the target, or
+ * a configuration whose protocol number has no backend behind it). In
+ * that case wgs->backend is left NULL and the caller must treat the
  * session as dead rather than exiting: the other tabs in the frame are
  * not part of our connection attempt and have to survive it.
  */
@@ -427,6 +451,10 @@ static bool start_backend(WinGuiSeat *wgs)
     wgs->tried_configured_password = false;
 
     vt = backend_vt_from_conf(wgs->conf);
+    if (!vt) {
+        show_connection_error(wgs, "Unsupported protocol number found");
+        return false;
+    }
 
     seat_set_trust_status(&wgs->seat, true);
     error = backend_init(vt, &wgs->seat, &backend, wgs->logctx, wgs->conf,
@@ -437,20 +465,8 @@ static bool start_backend(WinGuiSeat *wgs)
                          conf_get_bool(wgs->conf, CONF_tcp_keepalives));
     if (error) {
 
-        char *str = dupprintf("%s Error", appname);
-        char *msg;
-        if (cmdline_tooltype & TOOLTYPE_NONNETWORK) {
-            /* Special case for pterm. */
-            msg = dupprintf("Unable to open terminal:\n%s", error);
-        } else {
-            msg = dupprintf("Unable to open connection to\n%s\n%s",
-                            conf_dest(wgs->conf), error);
-        }
+        show_connection_error(wgs, error);
         sfree(error);
-        MessageBox(tab_frame_hwnd ? tab_frame_hwnd : NULL, msg, str,
-                   MB_ICONERROR | MB_OK);
-        sfree(str);
-        sfree(msg);
 
         /*
          * Report the failure and give up on this connection only.
