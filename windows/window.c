@@ -2001,21 +2001,177 @@ static void close_tab(int idx, bool always_warn)
  * The ID stored with each session's menu item encodes its index in
  * sesslist, so the command handler can work out which session was
  * picked.
+ *
+ * A menu is a flat list, but the configuration box shows the sessions
+ * as a tree the user can drag into an order of their own, so the menu
+ * has to reproduce that order: the two are the same list of sessions,
+ * and an item which moves in one of them and not the other is
+ * disconcerting. The dragged order is kept in a separate file (see
+ * read_sessions_order()); the items are named in it depth first, with a
+ * '/' on the end of a folder's name. Items the file doesn't mention - a
+ * session saved since the last drag - come after the ones it does, in
+ * the alphabetical order sesslist supplied them in, which is where the
+ * tree puts them as well.
  */
+struct saved_order {
+    char **keys;
+    int n;
+    size_t size;
+};
+
+static void saved_order_load(struct saved_order *so)
+{
+    strbuf *sb;
+
+    so->keys = NULL;
+    so->n = so->size = 0;
+
+    sb = read_sessions_order();
+    if (!sb)
+        return;
+
+    BinarySource src[1];
+
+    BinarySource_BARE_INIT_PL(src, ptrlen_from_strbuf(sb));
+    while (true) {
+        const char *entry = get_asciz(src);
+
+        if (get_err(src))
+            break;
+        if (!*entry)
+            continue;
+        sgrowarray(so->keys, so->size, so->n);
+        so->keys[so->n++] = dupstr(entry);
+    }
+    strbuf_free(sb);
+}
+
+static void saved_order_free(struct saved_order *so)
+{
+    int i;
+
+    for (i = 0; i < so->n; i++)
+        sfree(so->keys[i]);
+    sfree(so->keys);
+}
+
+/* Where an item with this key (path, '/' on the end of a folder) comes. */
+static int saved_order_rank(const struct saved_order *so, const char *key)
+{
+    int i;
+
+    for (i = 0; i < so->n; i++)
+        if (!strcmp(so->keys[i], key))
+            return i;
+    return INT_MAX;                    /* not mentioned: keep it last */
+}
+
+/* One item of the menu at some level of the folder tree. */
+struct saved_menu_item {
+    char *path;       /* full path, with a '/' on the end of a folder's */
+    bool isfolder;
+    int index;        /* index in sesslist, for a session */
+    int rank;         /* position in the saved order */
+};
+
+static void build_saved_menu_level(HMENU menu, const char *prefix,
+                                   const struct saved_order *so,
+                                   int *emitted, int limit)
+{
+    struct saved_menu_item *items = NULL;
+    int nitems = 0;
+    size_t size = 0;
+    size_t plen = strlen(prefix);
+    int i, j;
+
+    /*
+     * Work out what sits directly inside this folder: the sessions
+     * whose names are `prefix' followed by a name containing no '/',
+     * and the folders which the names of the others put in here.
+     */
+    for (i = 1; i < sesslist.nsessions; i++) {
+        const char *name = sesslist.sessions[i];
+        const char *rest, *slash;
+        size_t clen;
+        bool isfolder;
+        char *path;
+
+        if (strncmp(name, prefix, plen) != 0)
+            continue;
+        rest = name + plen;
+        if (!*rest)
+            continue;
+
+        slash = strchr(rest, '/');
+        isfolder = (slash != NULL);
+        clen = isfolder ? (size_t)(slash - rest) : strlen(rest);
+        path = isfolder ? dupprintf("%s%.*s/", prefix, (int)clen, rest)
+                        : dupprintf("%s%.*s", prefix, (int)clen, rest);
+
+        for (j = 0; j < nitems; j++)
+            if (!strcmp(items[j].path, path))
+                break;
+        if (j < nitems) {
+            sfree(path);           /* a folder that several sessions share */
+            continue;
+        }
+
+        sgrowarray(items, size, nitems);
+        items[nitems].path = path;
+        items[nitems].isfolder = isfolder;
+        items[nitems].index = isfolder ? -1 : i;
+        items[nitems].rank = saved_order_rank(so, path);
+        nitems++;
+    }
+
+    /*
+     * Put them in the order the tree shows them: the ones named in the
+     * saved order, in that order, then the rest as they arrived (which
+     * is alphabetical, since sesslist is sorted). Insertion sort, so
+     * that the unmentioned items keep that order rather than being
+     * shuffled as qsort is free to do.
+     */
+    for (i = 1; i < nitems; i++) {
+        struct saved_menu_item item = items[i];
+
+        for (j = i; j > 0 && items[j - 1].rank > item.rank; j--)
+            items[j] = items[j - 1];
+        items[j] = item;
+    }
+
+    for (i = 0; i < nitems; i++) {
+        const char *label = items[i].path + plen;
+
+        if (items[i].isfolder) {
+            HMENU sub = CreatePopupMenu();
+            char *text;
+
+            build_saved_menu_level(sub, items[i].path, so, emitted, limit);
+            if (!GetMenuItemCount(sub)) {
+                /* Everything in it was past the menu's size limit. */
+                DestroyMenu(sub);
+                continue;
+            }
+            text = dupprintf("%.*s", (int)(strlen(label) - 1), label);
+            AppendMenu(menu, MF_POPUP | MF_ENABLED, (UINT_PTR)sub, text);
+            sfree(text);
+        } else if (*emitted < limit) {
+            AppendMenu(menu, MF_ENABLED,
+                       IDM_SAVED_MIN + (items[i].index - 1) * MENU_SAVED_STEP,
+                       label);
+            (*emitted)++;
+        }
+    }
+
+    for (i = 0; i < nitems; i++)
+        sfree(items[i].path);
+    sfree(items);
+}
+
 static void build_savedsess_menu(HMENU menu)
 {
-    /*
-     * level_menu[N] is the menu to which the next item at that depth
-     * should be added, and level_prefix[N] describes the folder path
-     * that menu stands for (as a prefix of the session name currently
-     * being processed).
-     */
-    HMENU level_menu[9];
-    const char *level_prefix[9];
-    size_t level_prefixlen[9];
-    int nlevels = 1;
-    const char *prevname = NULL;
-    int i, limit;
+    struct saved_order so;
+    int emitted = 0, limit;
 
     while (DeleteMenu(menu, 0, MF_BYPOSITION))
         continue;
@@ -2025,48 +2181,18 @@ static void build_savedsess_menu(HMENU menu)
         return;
     }
 
-    level_menu[0] = menu;
-
-    limit = (sesslist.nsessions <= MENU_SAVED_MAX + 1)
-        ? sesslist.nsessions : MENU_SAVED_MAX + 1;
-
     /*
-     * sesslist is sorted, so the sessions in any one folder arrive
-     * consecutively, and a folder only needs a new submenu when the
-     * previous session didn't have the same folder path.
+     * MENU_SAVED_STEP spaces the ids out, so only so many sessions fit
+     * in the range IDM_SAVED_MIN .. IDM_SAVED_MAX. The first ones in
+     * display order are the ones to keep.
      */
-    for (i = 1; i < limit; i++) {
-        const char *name = sesslist.sessions[i];
-        const char *p = name;
-        const char *slash;
-        int level = 0;
+    limit = sesslist.nsessions - 1;
+    if (limit > MENU_SAVED_MAX)
+        limit = MENU_SAVED_MAX;
 
-        while ((slash = strchr(p, '/')) != NULL) {
-            size_t plen = (size_t)(slash - name) + 1;
-
-            if (level + 1 >= nlevels ||
-                level_prefixlen[level + 1] != plen ||
-                !prevname ||
-                memcmp(level_prefix[level + 1], name, plen) != 0) {
-                HMENU sub = CreatePopupMenu();
-                char *label = dupprintf("%.*s", (int)(slash - p), p);
-                AppendMenu(level_menu[level], MF_POPUP | MF_ENABLED,
-                           (UINT_PTR)sub, label);
-                sfree(label);
-                level_menu[level + 1] = sub;
-                level_prefix[level + 1] = name;
-                level_prefixlen[level + 1] = plen;
-                nlevels = level + 2;
-            }
-
-            level++;
-            p = slash + 1;
-        }
-
-        AppendMenu(level_menu[level], MF_ENABLED,
-                   IDM_SAVED_MIN + (i - 1) * MENU_SAVED_STEP, p);
-        prevname = name;
-    }
+    saved_order_load(&so);
+    build_saved_menu_level(menu, "", &so, &emitted, limit);
+    saved_order_free(&so);
 }
 
 static void frame_build_saved_menu(void)
