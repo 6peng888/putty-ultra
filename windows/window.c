@@ -398,10 +398,19 @@ static const SeatVtable win_seat_vt = {
     .get_cursor_position = win_seat_get_cursor_position,
 };
 
-static void start_backend(WinGuiSeat *wgs)
+/*
+ * Start this session's backend. Returns false if the connection could
+ * not even be opened (a network-layer error reported synchronously by
+ * backend_init, such as a jump host that refuses to reach the target).
+ * In that case wgs->backend is left NULL and the caller must treat the
+ * session as dead rather than exiting: the other tabs in the frame are
+ * not part of our connection attempt and have to survive it.
+ */
+static bool start_backend(WinGuiSeat *wgs)
 {
     const struct BackendVtable *vt;
     char *error, *realhost;
+    Backend *backend = NULL;
     int i;
 
 
@@ -411,7 +420,7 @@ static void start_backend(WinGuiSeat *wgs)
     vt = backend_vt_from_conf(wgs->conf);
 
     seat_set_trust_status(&wgs->seat, true);
-    error = backend_init(vt, &wgs->seat, &wgs->backend, wgs->logctx, wgs->conf,
+    error = backend_init(vt, &wgs->seat, &backend, wgs->logctx, wgs->conf,
                          conf_get_str(wgs->conf, CONF_host),
                          conf_get_int(wgs->conf, CONF_port),
                          &realhost,
@@ -429,11 +438,24 @@ static void start_backend(WinGuiSeat *wgs)
                             conf_dest(wgs->conf), error);
         }
         sfree(error);
-        MessageBox(NULL, msg, str, MB_ICONERROR | MB_OK);
+        MessageBox(tab_frame_hwnd ? tab_frame_hwnd : NULL, msg, str,
+                   MB_ICONERROR | MB_OK);
         sfree(str);
         sfree(msg);
-        exit(0);
+
+        /*
+         * Report the failure and give up on this connection only.
+         * Quitting here would take down every other tab, including
+         * sessions that are connected perfectly well, just because one
+         * jump host refused to forward to its target. The caller turns
+         * the tab into a dead session, whose "Restart Session" item
+         * retries this same connection. (backend_init() does not hand
+         * back a usable backend when it fails, so there is nothing we
+         * could free, and wgs->backend stays NULL.)
+         */
+        return false;
     }
+    wgs->backend = backend;
     term_setup_window_titles(wgs->term, realhost);
     sfree(realhost);
 
@@ -461,6 +483,8 @@ static void start_backend(WinGuiSeat *wgs)
     wgs->session_closed = false;
     if (tab_frame_hwnd)
         InvalidateRect(tab_frame_hwnd, NULL, false);   /* un-strike the tab */
+
+    return true;
 }
 
 static void close_session(void *vctx)
@@ -957,7 +981,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     }
 
     /* Socket notifications go to the frame; see frame_create. */
-    start_backend(wgs);
+    bool backend_started = start_backend(wgs);
 
     /*
      * Set up the initial input locale.
@@ -972,6 +996,14 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     UpdateWindow(wgs->term_hwnd);
 
     gui_terminal_ready(wgs->term_hwnd, &wgs->seat, wgs->backend);
+
+    /*
+     * A session whose connection could not be opened at all stays in
+     * the strip as a dead tab, offering "Restart Session" and "Change
+     * Settings...", rather than bringing the whole program down.
+     */
+    if (!backend_started)
+        close_session(wgs);
 
     /*
      * Come up maximised if that is how the application was closed, but
@@ -3359,7 +3391,7 @@ static void new_session_finish(WinGuiSeat *wgs)
     }
 
     /* Socket notifications go to the frame; see frame_create. */
-    start_backend(wgs);
+    bool backend_started = start_backend(wgs);
 
     set_input_locale(wgs, GetKeyboardLayout(0));
 
@@ -3368,6 +3400,15 @@ static void new_session_finish(WinGuiSeat *wgs)
     UpdateWindow(wgs->term_hwnd);
 
     gui_terminal_ready(wgs->term_hwnd, &wgs->seat, wgs->backend);
+
+    /*
+     * If the connection could not be opened, keep the tab as a dead
+     * session so it can be restarted once its settings (or the jump
+     * host it goes through) have been fixed. The tabs already open are
+     * none of this session's business.
+     */
+    if (!backend_started)
+        close_session(wgs);
 
     ShowWindow(tab_frame_hwnd, SW_SHOW);
     SetForegroundWindow(tab_frame_hwnd);
