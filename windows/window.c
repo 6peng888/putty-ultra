@@ -1111,10 +1111,18 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
             timeout = 0;
         } else {
             timeout = INFINITE;
-            /* The messages seem unreliable; especially if we're being tricky */
+            /*
+             * The messages seem unreliable; especially if we're being
+             * tricky. The terminal windows are children of the frame in
+             * this build, so the window that holds the keyboard is
+             * GetFocus(), not GetForegroundWindow() (which is the frame
+             * itself): comparing against the latter would mark every
+             * session as unfocused, leaving the active pane's cursor
+             * hollow and never blinking.
+             */
             if (tab_active >= 0 && tab_active < tab_count)
                 term_set_focus(tab_list[tab_active]->term,
-                               GetForegroundWindow() ==
+                               GetFocus() ==
                                tab_list[tab_active]->term_hwnd);
         }
 
@@ -3759,6 +3767,16 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         if (LOWORD(wParam) == WA_INACTIVE) {
             g_batch_edit_was_focused =
                 (g_batch_edit != NULL && GetFocus() == g_batch_edit);
+        } else if (LOWORD(wParam) == WA_CLICKACTIVE) {
+            /*
+             * Activated by a click somewhere in the frame: Windows has
+             * already given the keyboard to whatever was clicked, which
+             * may be a pane of a split screen rather than the batch
+             * input box. Restoring the box here would take the
+             * keystrokes away from the pane the user pointed at, so
+             * leave the focus exactly where the click put it.
+             */
+            g_batch_edit_was_focused = false;
         } else if (g_batch_edit_was_focused && g_batch_h > 0 &&
                    g_batch_edit && IsWindow(g_batch_edit)) {
             g_batch_edit_was_focused = false;
@@ -6982,7 +7000,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
          * border follow the pane the user is working in. (The same
          * happens when a pane is given the keyboard focus; doing it here
          * as well covers clicks in a pane that already had it.)
+         *
+         * A left click must also carry the keyboard into the pane: the
+         * batch input box, or the frame itself, may be the window that
+         * holds it, and then the text the user types next would go
+         * there instead of to the pane just clicked.
          */
+        if (message == WM_LBUTTONDOWN) {
+            g_batch_edit_was_focused = false;
+            SetFocus(hwnd);
+        }
         if (message == WM_LBUTTONDOWN || message == WM_MBUTTONDOWN ||
             message == WM_RBUTTONDOWN)
             frame_pane_focused(wgs);
