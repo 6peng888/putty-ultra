@@ -1076,10 +1076,16 @@ static INT_PTR CALLBACK PrefsProc(HWND hwnd, UINT msg,
                           "Ctrl+1 .. Ctrl+9 switch to the tab with that number");
         dlg_set_text_i18n(hwnd, IDC_PREF_CTRLSHIFTW,
                           "Ctrl+Shift+W closes the active tab");
+        dlg_set_text_i18n(hwnd, IDC_PREF_BATCH_CTRLENTER,
+                          "Send batch input with Ctrl+Enter (otherwise "
+                          "with Enter)");
         CheckDlgButton(hwnd, IDC_PREF_CTRLDIGIT,
                        prefs.ctrl_digit_switch ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(hwnd, IDC_PREF_CTRLSHIFTW,
                        prefs.ctrl_shift_w_close ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(hwnd, IDC_PREF_BATCH_CTRLENTER,
+                       prefs.batch_input_send_ctrl_enter ?
+                       BST_CHECKED : BST_UNCHECKED);
         return 1;
 
       case WM_COMMAND:
@@ -1089,6 +1095,9 @@ static INT_PTR CALLBACK PrefsProc(HWND hwnd, UINT msg,
                 (IsDlgButtonChecked(hwnd, IDC_PREF_CTRLDIGIT) == BST_CHECKED);
             prefs.ctrl_shift_w_close =
                 (IsDlgButtonChecked(hwnd, IDC_PREF_CTRLSHIFTW) == BST_CHECKED);
+            prefs.batch_input_send_ctrl_enter =
+                (IsDlgButtonChecked(hwnd, IDC_PREF_BATCH_CTRLENTER) ==
+                 BST_CHECKED);
             gui_prefs_save(&prefs);
             EndDialog(hwnd, 1);
             return 0;
@@ -1112,6 +1121,15 @@ void modal_preferences_box(HWND hwnd)
     DialogBox(hinst, MAKEINTRESOURCE(IDD_PREFS), hwnd, PrefsProc);
     EnableWindow(hwnd, 1);
     SetActiveWindow(hwnd);
+}
+
+void gui_prefs_set_batch_input_show(bool show)
+{
+    gui_prefs_init();
+    if (prefs.batch_input_show == show)
+        return;
+    prefs.batch_input_show = show;
+    gui_prefs_save(&prefs);
 }
 
 struct hostkey_dialog_ctx {

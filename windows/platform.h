@@ -672,6 +672,8 @@ HWND event_log_window(void);
 struct gui_prefs {
     bool ctrl_digit_switch;   /* Ctrl+1..Ctrl+9 select the tab with that number */
     bool ctrl_shift_w_close;  /* Ctrl+Shift+W closes the active tab */
+    bool batch_input_show;    /* show the batch input panel at the bottom */
+    bool batch_input_send_ctrl_enter; /* Ctrl+Enter sends batch input, else Enter */
 };
 
 /* Read the stored preferences; called once, before the first menu. */
@@ -682,6 +684,13 @@ const struct gui_prefs *gui_prefs_get(void);
 
 /* Show the Preferences dialogue, modal to `hwnd'. */
 void modal_preferences_box(HWND hwnd);
+
+/*
+ * Toggle whether the batch input panel is shown (the title bar menu's
+ * "Show Batch Input" item). Updates the stored preferences so the
+ * choice is remembered.
+ */
+void gui_prefs_set_batch_input_show(bool show);
 
 void gui_prefs_load(struct gui_prefs *prefs);   /* missing file => defaults */
 void gui_prefs_save(const struct gui_prefs *prefs);

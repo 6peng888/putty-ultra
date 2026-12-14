@@ -62,6 +62,7 @@
 #define IDM_SPLIT_LR  0x0220     /* split the active pane left/right */
 #define IDM_SPLIT_TB  0x0230     /* split the active pane top/bottom */
 #define IDM_SPLIT_OFF 0x0240     /* cancel the split screen */
+#define IDM_BATCHINPUT 0x0250    /* toggle the batch input panel */
 
 #define IDM_SPECIAL_MIN 0x0400
 #define IDM_SPECIAL_MAX 0x0800
@@ -236,6 +237,18 @@ static int g_strip_h = 0;            /* height of the whole tab strip */
 static bool g_relayout_pending = false;  /* WM_TAB_RELAYOUT already posted */
 static HFONT g_tab_font = NULL;      /* label font, scaled to the DPI */
 static int g_tab_font_dpi = 0;       /* DPI g_tab_font was built for */
+
+/*
+ * The batch input panel along the bottom of the frame: a text box (made
+ * when the panel is first needed), a row of checkboxes picking which
+ * tabs receive the text, and a painted caption. g_batch_h is the height
+ * the panel takes from the bottom of the frame's client area, or 0 when
+ * the panel is hidden.
+ */
+static HWND g_batch_edit = NULL;
+static int g_batch_h = 0;
+static RECT g_batch_label_rect;
+static bool g_batch_edit_was_focused = false;  /* had focus when deactivated */
 
 /*
  * Set by frame_create if the remembered geometry says the frame should
@@ -697,6 +710,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     wgs->caret_x = wgs->caret_y = -1;
     wgs->busy_status = BUSY_NOT;
     wgs->font_zoom = FONT_ZOOM_NORMAL;
+    wgs->batch_input_target = true;
 
     wgs->conf = conf_new();
 
@@ -1106,8 +1120,20 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
                 goto finished;         /* two-level break */
 
             HWND logbox = event_log_window();
-            if (!(IsWindow(logbox) && IsDialogMessage(logbox, &msg)))
+            if (!(IsWindow(logbox) && IsDialogMessage(logbox, &msg))) {
+                /*
+                 * The terminal windows translate their keys themselves,
+                 * so the loop normally never calls TranslateMessage; the
+                 * batch input edit box is an ordinary edit control and
+                 * does need its keystrokes translated into WM_CHAR.
+                 * Enter is left to the edit box's own procedure, which
+                 * either sends the text or inserts a line break.
+                 */
+                if (g_batch_edit && msg.hwnd == g_batch_edit &&
+                    msg.message == WM_KEYDOWN && msg.wParam != VK_RETURN)
+                    TranslateMessage(&msg);
                 sw_DispatchMessage(&msg);
+            }
 
             /*
              * WM_NETEVENT messages seem to jump ahead of others in
@@ -1190,6 +1216,11 @@ static void wgs_cleanup(WinGuiSeat *wgs)
         DestroyMenu(wgs->savedsess_menu);
     if (wgs->specials_menu)
         DestroyMenu(wgs->specials_menu);
+    if (wgs->batch_check) {
+        if (IsWindow(wgs->batch_check))
+            DestroyWindow(wgs->batch_check);
+        wgs->batch_check = NULL;
+    }
     if (wgs->popup_menus[CTXMENU].menu)
         DestroyMenu(wgs->popup_menus[CTXMENU].menu);
     /* The SYSMENU is the window's own system menu; let Windows free it. */
@@ -1401,6 +1432,303 @@ static int tab_strip_height(void)
     return g_strip_h > 0 ? g_strip_h : tab_row_height();
 }
 
+/* ===== Batch input panel (added modification) =====
+ *
+ * A strip along the bottom of the frame, shown when the Preferences
+ * option asks for it: checkboxes select which tabs receive the text,
+ * and a multiline edit box holds the text to broadcast. Enter or
+ * Ctrl+Enter (whichever the Preferences option selects) sends it to
+ * every ticked tab, just as if it had been typed into each session.
+ */
+
+/* Send the text in the batch input box to every ticked tab. Each line
+ * break becomes a carriage return (what Enter sends to a terminal), and
+ * a final one is added if missing, so the text is submitted the way a
+ * typed command would be. The box is then cleared. */
+static void batch_input_send(void)
+{
+    int len, i, outlen = 0;
+    wchar_t *text, *out, *p;
+
+    if (!g_batch_edit || !IsWindow(g_batch_edit))
+        return;
+    len = GetWindowTextLengthW(g_batch_edit);
+    if (len <= 0)
+        return;
+
+    text = snewn(len + 2, wchar_t);
+    GetWindowTextW(g_batch_edit, text, len + 1);
+    text[len] = L'\0';
+
+    out = snewn(len + 2, wchar_t);
+    for (p = text; *p; p++) {
+        if (*p == L'\r') {
+            if (p[1] == L'\n')
+                p++;
+            out[outlen++] = L'\r';
+        } else if (*p == L'\n') {
+            out[outlen++] = L'\r';
+        } else {
+            out[outlen++] = *p;
+        }
+    }
+    if (outlen > 0 && out[outlen - 1] != L'\r')
+        out[outlen++] = L'\r';
+
+    if (outlen > 0) {
+        for (i = 0; i < tab_count; i++) {
+            WinGuiSeat *w = tab_list[i];
+            bool saved_no_bracketed;
+
+            if (!w || !w->batch_input_target || !w->term || !w->backend)
+                continue;
+            /*
+             * Send the text the way a paste is fed to the terminal: it
+             * gets converted to the session's input encoding, and the
+             * line breaks count as Return keypresses (so they also end
+             * lines in modes with local line editing). Bracketed paste
+             * is suppressed for the moment so that the text really is
+             * submitted rather than just placed in the shell's editor.
+             */
+            saved_no_bracketed = w->term->no_bracketed_paste;
+            w->term->no_bracketed_paste = true;
+            term_do_paste(w->term, out, outlen);
+            w->term->no_bracketed_paste = saved_no_bracketed;
+        }
+        SetWindowTextW(g_batch_edit, L"");
+    }
+
+    sfree(text);
+    sfree(out);
+}
+
+/* Should the Enter key as currently modified send the batch input? */
+static bool batch_send_chord(bool ctrl)
+{
+    return ctrl == gui_prefs_get()->batch_input_send_ctrl_enter;
+}
+
+/*
+ * Window procedure of the batch input edit box. Enter either sends the
+ * text or inserts a line break, depending on which chord the
+ * Preferences option made the send key.
+ */
+static WNDPROC g_batch_edit_oldproc = NULL;
+static LRESULT CALLBACK batch_edit_proc(HWND hwnd, UINT message,
+                                        WPARAM wParam, LPARAM lParam)
+{
+    if (message == WM_KEYDOWN && wParam == VK_RETURN) {
+        bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+
+        if (batch_send_chord(ctrl)) {
+            batch_input_send();
+        } else {
+            SendMessageW(hwnd, EM_REPLACESEL, TRUE, (LPARAM)L"\r\n");
+        }
+        return 0;
+    }
+    return CallWindowProcW(g_batch_edit_oldproc, hwnd, message,
+                           wParam, lParam);
+}
+
+/* Create the text box on first use. */
+static void batch_panel_create_edit(void)
+{
+    if (g_batch_edit || !tab_frame_hwnd)
+        return;
+    g_batch_edit = CreateWindowExW(
+        WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_LEFT |
+        ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL,
+        0, 0, 100, 40, tab_frame_hwnd, NULL, hinst, NULL);
+    if (g_batch_edit) {
+        SendMessageW(g_batch_edit, WM_SETFONT,
+                     (WPARAM)tab_label_font(), FALSE);
+        g_batch_edit_oldproc = (WNDPROC)(LONG_PTR)SetWindowLongPtrW(
+            g_batch_edit, GWLP_WNDPROC, (LONG_PTR)batch_edit_proc);
+    }
+}
+
+/* The caption shown to the left of the text box, as a wide string. */
+static wchar_t *batch_caption_wide(void)
+{
+    return dup_mb_to_wc(CP_UTF8, i18n_or("Batch input:"));
+}
+
+/*
+ * Lay out the batch input panel for a frame client area `cw' wide and
+ * `ch' high, creating its controls if needed, and set g_batch_h to the
+ * height it takes from the bottom (0 when the panel is hidden). Called
+ * from tab_update_layout so the panel follows tab changes and resizes.
+ */
+static void batch_panel_layout(int cw, int ch)
+{
+    bool show = gui_prefs_get()->batch_input_show;
+    int i, pad, row_h, gap, edit_h, x, y, width, panel_top, panel_h;
+    int chk_x[MAX_TABS], chk_y[MAX_TABS], chk_w[MAX_TABS];
+    HDC hdc;
+    HFONT oldfont;
+    wchar_t *caption;
+    SIZE sz;
+    int capw;
+
+    if (!tab_frame_hwnd)
+        return;
+
+    if (!show) {
+        for (i = 0; i < tab_count; i++) {
+            WinGuiSeat *w = tab_list[i];
+
+            if (w->batch_check)
+                ShowWindow(w->batch_check, SW_HIDE);
+        }
+        if (g_batch_edit)
+            ShowWindow(g_batch_edit, SW_HIDE);
+        g_batch_h = 0;
+        SetRectEmpty(&g_batch_label_rect);
+        return;
+    }
+
+    batch_panel_create_edit();
+
+    pad = tab_scale(4);
+    row_h = tab_scale(18);
+    gap = tab_scale(4);
+    edit_h = tab_scale(36);
+
+    hdc = GetDC(tab_frame_hwnd);
+    oldfont = SelectObject(hdc, tab_label_font());
+
+    /* The checkboxes, in tab order, wrapping onto further rows. */
+    x = pad;
+    y = pad;
+    for (i = 0; i < tab_count; i++) {
+        WinGuiSeat *w = tab_list[i];
+        wchar_t label[1024];
+        wchar_t cur[1024];
+        SIZE tsz;
+        int box_w;
+
+        if (!w->batch_check) {
+            tab_label(i, label, lenof(label));
+            w->batch_check = CreateWindowExW(
+                0, L"BUTTON", label,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                0, 0, 10, row_h, tab_frame_hwnd, NULL, hinst, NULL);
+            if (w->batch_check) {
+                SetWindowLongPtrW(w->batch_check, GWLP_USERDATA, (LONG_PTR)w);
+                SendMessageW(w->batch_check, WM_SETFONT,
+                             (WPARAM)tab_label_font(), FALSE);
+            }
+        }
+        if (!w->batch_check) {
+            chk_x[i] = chk_y[i] = 0;
+            chk_w[i] = 0;
+            continue;
+        }
+
+        tab_label(i, label, lenof(label));
+        GetWindowTextW(w->batch_check, cur, lenof(cur));
+        if (wcscmp(cur, label))
+            SetWindowTextW(w->batch_check, label);
+        SendMessageW(w->batch_check, BM_SETCHECK,
+                     w->batch_input_target ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        GetTextExtentPoint32W(hdc, label, (int)wcslen(label), &tsz);
+        box_w = tsz.cx + tab_scale(22);
+        if (box_w < tab_scale(40))
+            box_w = tab_scale(40);
+        if (box_w > cw - 2 * pad)
+            box_w = cw - 2 * pad;
+        if (box_w < 1)
+            box_w = 1;
+        if (x > pad && x + box_w > cw - pad) {
+            x = pad;
+            y += row_h;
+        }
+        chk_x[i] = x;
+        chk_y[i] = y;
+        chk_w[i] = box_w;
+        x += box_w + gap;
+    }
+    y += row_h + gap;
+
+    /* Caption and text box on the row below the checkboxes. */
+    caption = batch_caption_wide();
+    if (caption)
+        GetTextExtentPoint32W(hdc, caption, (int)wcslen(caption), &sz);
+    else
+        sz.cx = 0;
+    capw = sz.cx + tab_scale(4);
+    sfree(caption);
+
+    panel_h = y + edit_h + pad;
+    panel_top = ch - panel_h;
+    if (panel_top < 0)
+        panel_top = 0;
+    g_batch_h = ch - panel_top;
+    if (g_batch_h < 0)
+        g_batch_h = 0;
+
+    for (i = 0; i < tab_count; i++) {
+        WinGuiSeat *w = tab_list[i];
+
+        if (!w->batch_check || chk_w[i] <= 0)
+            continue;
+        SetWindowPos(w->batch_check, NULL,
+                     chk_x[i], panel_top + chk_y[i], chk_w[i], row_h,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        ShowWindow(w->batch_check, SW_SHOW);
+    }
+
+    g_batch_label_rect.left = pad;
+    g_batch_label_rect.right = pad + capw;
+    g_batch_label_rect.top = panel_top + y;
+    g_batch_label_rect.bottom = panel_top + y + edit_h;
+
+    if (g_batch_edit) {
+        width = cw - (pad + capw + gap) - pad;
+        if (width < 1)
+            width = 1;
+        SetWindowPos(g_batch_edit, NULL, pad + capw + gap, panel_top + y,
+                     width, edit_h, SWP_NOZORDER | SWP_NOACTIVATE);
+        ShowWindow(g_batch_edit, SW_SHOW);
+    }
+
+    SelectObject(hdc, oldfont);
+    ReleaseDC(tab_frame_hwnd, hdc);
+}
+
+/* Paint the batch input panel's caption (the controls paint themselves). */
+static void batch_panel_paint(HDC hdc)
+{
+    HFONT oldf;
+    wchar_t *caption;
+
+    if (g_batch_h <= 0 || !tab_frame_hwnd)
+        return;
+    caption = batch_caption_wide();
+    if (!caption)
+        return;
+
+    oldf = SelectObject(hdc, tab_label_font());
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, GetSysColor(COLOR_BTNTEXT));
+    DrawTextW(hdc, caption, -1, &g_batch_label_rect,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    SelectObject(hdc, oldf);
+    sfree(caption);
+}
+
+/* Re-apply the Preferences settings to the panel (called after the
+ * Preferences dialogue is accepted). */
+static void batch_panel_refresh(void)
+{
+    if (!tab_frame_hwnd)
+        return;
+    tab_relayout();
+}
+
 /*
  * Work out where every tab and the "+" button go. Tabs are laid out
  * left to right and wrapped onto further rows when they no longer fit
@@ -1519,6 +1847,8 @@ static void tab_update_layout(void)
 
     SelectObject(hdc, oldfont);
     ReleaseDC(tab_frame_hwnd, hdc);
+
+    batch_panel_layout(cw, ch);
 }
 
 static void frame_set_title(WinGuiSeat *wgs)
@@ -1901,7 +2231,7 @@ static bool frame_term_target(WinGuiSeat *wgs, RECT *rc)
 
     GetClientRect(tab_frame_hwnd, &fr);
     sh = tab_strip_height();
-    if (fr.right - fr.left <= 0 || fr.bottom - sh <= 0)
+    if (fr.right - fr.left <= 0 || fr.bottom - g_batch_h - sh <= 0)
         return false;
 
     if (g_split_root) {
@@ -1916,7 +2246,7 @@ static bool frame_term_target(WinGuiSeat *wgs, RECT *rc)
         area.left = 0;
         area.top = sh;
         area.right = fr.right;
-        area.bottom = fr.bottom;
+        area.bottom = fr.bottom - g_batch_h;
         split_compute(g_split_root, area);
 
         pane = split_find_leaf(g_split_root, wgs);
@@ -1934,7 +2264,7 @@ static bool frame_term_target(WinGuiSeat *wgs, RECT *rc)
     rc->left = 0;
     rc->top = sh;
     rc->right = fr.right;
-    rc->bottom = fr.bottom;
+    rc->bottom = fr.bottom - g_batch_h;
     return true;
 }
 
@@ -1954,7 +2284,7 @@ static bool split_pane_slot(WinGuiSeat *wgs, RECT *rc)
 
     GetClientRect(tab_frame_hwnd, &fr);
     sh = tab_strip_height();
-    if (fr.right - fr.left <= 0 || fr.bottom - sh <= 0)
+    if (fr.right - fr.left <= 0 || fr.bottom - g_batch_h - sh <= 0)
         return false;
 
     {
@@ -1964,7 +2294,7 @@ static bool split_pane_slot(WinGuiSeat *wgs, RECT *rc)
         area.left = 0;
         area.top = sh;
         area.right = fr.right;
-        area.bottom = fr.bottom;
+        area.bottom = fr.bottom - g_batch_h;
         split_compute(g_split_root, area);
 
         pane = split_find_leaf(g_split_root, wgs);
@@ -2015,13 +2345,13 @@ static WinGuiSeat *split_pane_at_screen(POINT pt)
 
     GetClientRect(tab_frame_hwnd, &fr);
     sh = tab_strip_height();
-    if (fr.right - fr.left <= 0 || fr.bottom - sh <= 0)
+    if (fr.right - fr.left <= 0 || fr.bottom - g_batch_h - sh <= 0)
         return NULL;
 
     area.left = 0;
     area.top = sh;
     area.right = fr.right;
-    area.bottom = fr.bottom;
+    area.bottom = fr.bottom - g_batch_h;
     split_compute(g_split_root, area);
 
     ScreenToClient(tab_frame_hwnd, &pt);
@@ -2368,7 +2698,7 @@ static void tab_relayout(void)
     sh = tab_strip_height();
 
     /* Not enough room left even for one row of terminal: don't shrink it */
-    if (ch - sh <= 0)
+    if (ch - sh - g_batch_h <= 0)
         return;
 
     /*
@@ -2401,7 +2731,7 @@ static void tab_relayout(void)
             WinGuiSeat *w = tab_list[i];
             ShowWindow(w->term_hwnd, i == tab_active ? SW_SHOW : SW_HIDE);
             SetWindowPos(w->term_hwnd, i == tab_active ? HWND_TOP : NULL,
-                         0, sh, cw, ch - sh,
+                         0, sh, cw, ch - sh - g_batch_h,
                          SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
         }
     }
@@ -3313,10 +3643,18 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
          * When the window is (re)activated - e.g. the user alt-tabs
          * back into PuTTY - give keyboard input focus to the terminal
          * of the currently active tab, so typing works immediately
-         * without having to click a tab first.
+         * without having to click a tab first - unless the user was
+         * typing in the batch input box and has come back to it.
          */
-        if (LOWORD(wParam) != WA_INACTIVE && tab_active >= 0 &&
-            tab_active < tab_count && tab_list && tab_list[tab_active])
+        if (LOWORD(wParam) == WA_INACTIVE) {
+            g_batch_edit_was_focused =
+                (g_batch_edit != NULL && GetFocus() == g_batch_edit);
+        } else if (g_batch_edit_was_focused && g_batch_h > 0 &&
+                   g_batch_edit && IsWindow(g_batch_edit)) {
+            g_batch_edit_was_focused = false;
+            SetFocus(g_batch_edit);
+        } else if (tab_active >= 0 &&
+                   tab_active < tab_count && tab_list && tab_list[tab_active])
             SetFocus(tab_list[tab_active]->term_hwnd);
         break;
       }
@@ -3442,6 +3780,17 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
          */
         FillRect(hdc, &fr, GetSysColorBrush(COLOR_BTNFACE));
 
+        /* Separator above the batch input panel, when it is shown. */
+        if (g_batch_h > 0) {
+            RECT sep;
+
+            sep.left = 0;
+            sep.top = fr.bottom - g_batch_h;
+            sep.right = fr.right;
+            sep.bottom = sep.top + 1;
+            FillRect(hdc, &sep, GetSysColorBrush(COLOR_3DSHADOW));
+        }
+
         /*
          * Mark the pane belonging to the active session: every pane's
          * terminal window is inset inside its slot, so filling the slot
@@ -3549,6 +3898,7 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         }
 
         SelectObject(hdc, oldf);
+        batch_panel_paint(hdc);
         EndPaint(hwnd, &ps);
         return 0;
       }
@@ -3779,6 +4129,11 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
                            MF_BYCOMMAND | flags);
             EnableMenuItem((HMENU)wParam, IDM_SPLIT_TB,
                            MF_BYCOMMAND | flags);
+            /* The batch input panel item is a toggle: check it while
+             * the panel is on show. */
+            CheckMenuItem((HMENU)wParam, IDM_BATCHINPUT, MF_BYCOMMAND |
+                          (gui_prefs_get()->batch_input_show ?
+                           MF_CHECKED : MF_UNCHECKED));
         } else if ((HMENU)wParam == frame_tab_menu) {
             /*
              * Reconnect makes sense only for a session whose
@@ -3825,6 +4180,25 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         }
         break;
 
+      case WM_COMMAND: {
+        /*
+         * A click on one of the batch input panel's checkboxes: record
+         * whether its tab should receive the text. The checkbox has
+         * already toggled itself (BS_AUTOCHECKBOX).
+         */
+        HWND ctl = (HWND)lParam;
+        if (HIWORD(wParam) == BN_CLICKED && ctl) {
+            WinGuiSeat *w = (WinGuiSeat *)GetWindowLongPtrW(ctl,
+                                                            GWLP_USERDATA);
+            if (w && w->batch_check == ctl) {
+                w->batch_input_target =
+                    SendMessageW(ctl, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                return 0;
+            }
+        }
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+      }
+
       case WM_SYSCOMMAND: {
         UINT sc = wParam & 0xFFF0;
 
@@ -3869,20 +4243,33 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
             split_cancel();
             return 0;
         }
+        /* Toggle the batch input panel, from the title bar's menu. */
+        if ((wParam & ~0xF) == IDM_BATCHINPUT) {
+            gui_prefs_set_batch_input_show(
+                !gui_prefs_get()->batch_input_show);
+            batch_panel_refresh();
+            return 0;
+        }
 
         if ((wParam & ~0xF) == IDM_NEWSESS) {
             open_new_session_dialog();
             return 0;
         }
         if ((wParam & ~0xF) == IDM_PREFERENCES) {
+            HWND prevfocus = GetFocus();
             modal_preferences_box(tab_frame_hwnd);
+            /* The batch input panel may have been shown or hidden. */
+            batch_panel_refresh();
             /*
              * Closing a modal dialogue leaves the keyboard focus on the
              * frame, which ignores the tab shortcuts, so give it back to
              * the session: a setting changed here has to be usable on
              * the very next keystroke, without first clicking a tab.
              */
-            if (tab_active >= 0 && tab_active < tab_count)
+            if (prevfocus && IsWindow(prevfocus) &&
+                prevfocus != tab_frame_hwnd)
+                SetFocus(prevfocus);
+            else if (tab_active >= 0 && tab_active < tab_count)
                 SetFocus(tab_list[tab_active]->term_hwnd);
             return 0;
         }
@@ -4072,6 +4459,8 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
          */
         save_frame_placement();
         tab_frame_hwnd = NULL;
+        g_batch_edit = NULL;
+        g_batch_h = 0;
 
         if (!g_quitting) {
             g_quitting = true;
@@ -4181,6 +4570,14 @@ static void frame_build_menu(void)
      */
     menu_add(sm, MF_ENABLED, IDM_SPLIT_LR, "Split &Left/Right...");
     menu_add(sm, MF_ENABLED, IDM_SPLIT_TB, "Split &Top/Bottom...");
+    AppendMenu(sm, MF_SEPARATOR, 0, 0);
+    /*
+     * Batch input panel visibility. A toggle rather than a dialogue
+     * setting: the check state in this menu shows whether the panel is
+     * on show, and the choice is remembered in the preferences file.
+     */
+    menu_add(sm, MF_ENABLED | MF_CHECKED, IDM_BATCHINPUT,
+             "Show &Batch Input");
     AppendMenu(sm, MF_SEPARATOR, 0, 0);
     menu_add(sm, MF_ENABLED, IDM_PREFERENCES, "&Preferences...");
     AppendMenu(sm, MF_SEPARATOR, 0, 0);
@@ -4504,6 +4901,7 @@ static WinGuiSeat *new_session(Conf *conf, const wchar_t *tab_name,
     wgs->caret_x = wgs->caret_y = -1;
     wgs->busy_status = BUSY_NOT;
     wgs->font_zoom = FONT_ZOOM_NORMAL;
+    wgs->batch_input_target = true;
     wgs->conf = conf;
     if (tab_name && *tab_name)
         wgs->tab_name = dupwcs(tab_name);
@@ -6343,6 +6741,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                     conf_get_int(wgs->conf, CONF_font_quality) !=
                     conf_get_int(prev_conf, CONF_font_quality))
                     wgs->font_zoom = FONT_ZOOM_NORMAL;
+    wgs->batch_input_target = true;
             }
 
             /*

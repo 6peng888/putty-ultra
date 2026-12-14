@@ -45,6 +45,11 @@ Preferences=首选项
 PuTTY Preferences=PuTTY 首选项
 Ctrl+1 .. Ctrl+9 switch to the tab with that number=Ctrl+1 .. Ctrl+9 切换到对应编号的标签页
 Ctrl+Shift+W closes the active tab=Ctrl+Shift+W 关闭当前标签页
+Show &Batch Input=显示批量输入(&B)
+Send batch input with Ctrl+Enter (otherwise with Enter)=用 Ctrl+Enter 发送批量输入（否则用 Enter 发送）
+
+# ===== 批量输入区域 =====
+Batch input:=批量输入：
 
 # ===== 分屏窗口 =====
 Split Screen=分屏

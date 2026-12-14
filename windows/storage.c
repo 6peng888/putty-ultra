@@ -1409,6 +1409,12 @@ static void gui_prefs_set_line(struct gui_prefs *prefs,
     else if (namelen == strlen("ctrl_shift_w_close") &&
              !memcmp(line, "ctrl_shift_w_close", namelen))
         prefs->ctrl_shift_w_close = value;
+    else if (namelen == strlen("batch_input_show") &&
+             !memcmp(line, "batch_input_show", namelen))
+        prefs->batch_input_show = value;
+    else if (namelen == strlen("batch_input_send_ctrl_enter") &&
+             !memcmp(line, "batch_input_send_ctrl_enter", namelen))
+        prefs->batch_input_send_ctrl_enter = value;
 }
 
 void gui_prefs_load(struct gui_prefs *prefs)
@@ -1419,6 +1425,8 @@ void gui_prefs_load(struct gui_prefs *prefs)
     /* Everything is on unless the file says otherwise. */
     prefs->ctrl_digit_switch = true;
     prefs->ctrl_shift_w_close = true;
+    prefs->batch_input_show = false;
+    prefs->batch_input_send_ctrl_enter = true;
 
     sb = read_arrangement_file(GUI_PREFS_FILE);
     if (!sb) {
@@ -1491,6 +1499,9 @@ void gui_prefs_save(const struct gui_prefs *prefs)
     sb = strbuf_new();
     put_fmt(sb, "ctrl_digit_switch=%d\r\n", prefs->ctrl_digit_switch ? 1 : 0);
     put_fmt(sb, "ctrl_shift_w_close=%d\r\n", prefs->ctrl_shift_w_close ? 1 : 0);
+    put_fmt(sb, "batch_input_show=%d\r\n", prefs->batch_input_show ? 1 : 0);
+    put_fmt(sb, "batch_input_send_ctrl_enter=%d\r\n",
+            prefs->batch_input_send_ctrl_enter ? 1 : 0);
     write_arrangement_file(GUI_PREFS_FILE, sb);
     strbuf_free(sb);
 

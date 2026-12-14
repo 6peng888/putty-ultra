@@ -184,6 +184,15 @@ struct WinGuiSeat {
     WPARAM last_wm_mousemove_wParam, last_wm_ncmousemove_wParam;
     LPARAM last_wm_mousemove_lParam, last_wm_ncmousemove_lParam;
     wchar_t pending_surrogate;
+
+    /*
+     * Batch input: whether this tab is one of the tabs currently
+     * selected to receive text from the batch input panel, and the
+     * checkbox beside it in that panel (created on demand, NULL while
+     * the panel has not been shown).
+     */
+    bool batch_input_target;
+    HWND batch_check;
 };
 
 extern const LogPolicyVtable win_gui_logpolicy_vt; /* in dialog.c */
