@@ -17,6 +17,7 @@
 #define IDD_HK_MOREINFO  116
 #define IDD_CA_CONFIG    117
 #define IDD_PREFS        118
+#define IDD_SPLITBOX     119
 
 #define IDN_LIST        1001
 #define IDN_COPY        1002
@@ -48,6 +49,9 @@
 
 #define IDC_PREF_CTRLDIGIT   1001
 #define IDC_PREF_CTRLSHIFTW  1002
+
+#define IDC_SPLIT_LABEL      1010
+#define IDC_SPLIT_LIST       1011
 
 #define ID_CUSTOM_CHMFILE 2000
 #define TYPE_CUSTOM_CHMFILE 2000

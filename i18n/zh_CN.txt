@@ -27,6 +27,9 @@ Chan&ge Settings...=修改设置(&G)...
 C&lear Scrollback=清除回滚缓冲区(&L)
 Rese&t Terminal=重置终端(&T)
 &Full Screen=全屏(&F)
+Split &Left/Right...=左右分屏(&L)...
+Split &Top/Bottom...=上下分屏(&T)...
+Cancel &Split Screen=取消分屏(&S)
 &Preferences...=首选项(&P)...
 &Help=帮助(&H)
 &About PuTTY=关于 PuTTY(&A)
@@ -42,6 +45,11 @@ Preferences=首选项
 PuTTY Preferences=PuTTY 首选项
 Ctrl+1 .. Ctrl+9 switch to the tab with that number=Ctrl+1 .. Ctrl+9 切换到对应编号的标签页
 Ctrl+Shift+W closes the active tab=Ctrl+Shift+W 关闭当前标签页
+
+# ===== 分屏窗口 =====
+Split Screen=分屏
+Choose a session for the new pane:=为新分屏选择会话：
+There is no other session to show in the new pane.=没有其它可放入新分屏的会话。
 
 # ===== 文件传输窗口 =====
 SFTP File Transfer=SFTP 文件传输

@@ -59,6 +59,9 @@
 #define IDM_XFER_SCP  0x01F0     /* placeholder, not implemented yet */
 #define IDM_SPECIALSEP 0x0200
 #define IDM_SELALL    0x0210
+#define IDM_SPLIT_LR  0x0220     /* split the active pane left/right */
+#define IDM_SPLIT_TB  0x0230     /* split the active pane top/bottom */
+#define IDM_SPLIT_OFF 0x0240     /* cancel the split screen */
 
 #define IDM_SPECIAL_MIN 0x0400
 #define IDM_SPECIAL_MAX 0x0800
@@ -177,6 +180,7 @@ static WinGuiSeat *frame_current_seat(void);
 static void frame_sync_scrollbars(void);
 static bool frame_corner_hotspot(POINT *pt);
 static HWND frame_create(int width, int height);
+static void frame_pane_focused(WinGuiSeat *wgs);
 static void save_frame_placement(void);
 static void wgs_cleanup(WinGuiSeat *wgs);
 
@@ -215,6 +219,7 @@ struct WinGuiSeatListNode wgslisthead = {
 #define TAB_CLOSE_W 16      /* width of a tab's close box */
 #define TAB_PLUS_W 24       /* width of the "+" (new session) button */
 #define TAB_GAP 2           /* gap around tabs and rows */
+#define SPLIT_BORDER 2      /* border drawn around each pane of a split */
 #define MAX_TABS 64
 static HWND tab_frame_hwnd = NULL;
 static WinGuiSeat **tab_list = NULL;
@@ -1081,7 +1086,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
         } else {
             timeout = INFINITE;
             /* The messages seem unreliable; especially if we're being tricky */
-            if (tab_active >= 0)
+            if (tab_active >= 0 && tab_active < tab_count)
                 term_set_focus(tab_list[tab_active]->term,
                                GetForegroundWindow() ==
                                tab_list[tab_active]->term_hwnd);
@@ -1573,6 +1578,25 @@ static void frame_set_title(WinGuiSeat *wgs)
     }
 }
 
+/*
+ * Put the application's own name back in the frame's caption when the
+ * last tab has gone and there is no session whose title to show.
+ */
+static void frame_reset_title(void)
+{
+    if (!tab_frame_hwnd)
+        return;
+    {
+        wchar_t *wname = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
+
+        if (wname) {
+            sw_SetWindowText(tab_frame_hwnd, wname);
+            sfree(wname);
+        }
+    }
+    InvalidateRect(tab_frame_hwnd, NULL, true);
+}
+
 static int tab_find(WinGuiSeat *wgs)
 {
     for (int i = 0; i < tab_count; i++)
@@ -1631,9 +1655,696 @@ static void tab_move(int from, int to)
         frame_set_title(tab_list[tab_active]);
 }
 
+/* ===== Split screen (added modification) =====
+ *
+ * The frame can show several sessions at once, laid out as a tree of
+ * panes: every leaf is one session's terminal window, and every
+ * internal node divides its own rectangle in two, either side by side
+ * or one above the other.
+ *
+ * The tree is NULL while the frame shows a single session, which is
+ * the normal state; it is built when the user asks for a split, and
+ * torn down again when closing tabs leaves just one pane behind.
+ * `tab_active' still names one session, as it always has: the split
+ * view is shown while that session has a pane of its own, and a tab
+ * which has no pane (one the user picked from the strip in the middle
+ * of a split) is shown on its own, filling the frame, exactly as it
+ * would with no split at all.
+ */
+struct split_pane {
+    bool leaf;                    /* true: shows `wgs'; false: divides */
+    bool horizontal;              /* dividing: top/bottom rather than L/R */
+    WinGuiSeat *wgs;              /* leaf: the session it shows */
+    RECT rect;                    /* leaf: where it goes in the frame */
+    struct split_pane *a, *b;     /* a = left/top, b = right/bottom */
+};
+
+static struct split_pane *g_split_root = NULL;
+
+static struct split_pane *split_leaf_new(WinGuiSeat *wgs)
+{
+    struct split_pane *n = snew(struct split_pane);
+
+    memset(n, 0, sizeof(*n));
+    n->leaf = true;
+    n->wgs = wgs;
+    return n;
+}
+
+static struct split_pane *split_node_new(bool horizontal,
+                                         struct split_pane *a,
+                                         struct split_pane *b)
+{
+    struct split_pane *n = snew(struct split_pane);
+
+    memset(n, 0, sizeof(*n));
+    n->horizontal = horizontal;
+    n->a = a;
+    n->b = b;
+    return n;
+}
+
+static void split_free(struct split_pane *n)
+{
+    if (!n)
+        return;
+    if (!n->leaf) {
+        split_free(n->a);
+        split_free(n->b);
+    }
+    sfree(n);
+}
+
+/* The pane showing `wgs', or NULL if that session has no pane. */
+static struct split_pane *split_find_leaf(struct split_pane *n, WinGuiSeat *wgs)
+{
+    struct split_pane *r;
+
+    if (!n)
+        return NULL;
+    if (n->leaf)
+        return n->wgs == wgs ? n : NULL;
+    r = split_find_leaf(n->a, wgs);
+    return r ? r : split_find_leaf(n->b, wgs);
+}
+
+/* Is this session one of the panes of the current split? */
+static bool split_has_pane(WinGuiSeat *wgs)
+{
+    return split_find_leaf(g_split_root, wgs) != NULL;
+}
+
+/*
+ * Turn the pane showing `target' into a division with `newseat' beside
+ * it: the session already there keeps the left (or top) half, and the
+ * new one takes the right (or bottom) half. Only that pane's rectangle
+ * is affected, so panes outside it stay exactly as they are.
+ */
+static bool split_insert(struct split_pane *n, WinGuiSeat *target,
+                         WinGuiSeat *newseat, bool horizontal)
+{
+    if (n->leaf) {
+        if (n->wgs != target)
+            return false;
+        n->leaf = false;
+        n->horizontal = horizontal;
+        n->wgs = NULL;
+        n->a = split_leaf_new(target);
+        n->b = split_leaf_new(newseat);
+        return true;
+    }
+    return split_insert(n->a, target, newseat, horizontal) ||
+        split_insert(n->b, target, newseat, horizontal);
+}
+
+/*
+ * Drop the pane showing `wgs'; its neighbour, and any pane around it,
+ * takes the space over. Returns the subtree that replaces `n' (NULL if
+ * nothing is left of it).
+ */
+static struct split_pane *split_remove_from(struct split_pane *n,
+                                            WinGuiSeat *wgs)
+{
+    if (n->leaf) {
+        if (n->wgs != wgs)
+            return n;
+        sfree(n);
+        return NULL;
+    }
+
+    n->a = split_remove_from(n->a, wgs);
+    n->b = split_remove_from(n->b, wgs);
+
+    if (!n->a && !n->b) {
+        sfree(n);
+        return NULL;
+    }
+    if (!n->a || !n->b) {
+        struct split_pane *keep = n->a ? n->a : n->b;
+
+        sfree(n);
+        return keep;
+    }
+    return n;
+}
+
+static void split_remove(WinGuiSeat *wgs)
+{
+    if (!g_split_root || !split_has_pane(wgs))
+        return;
+
+    g_split_root = split_remove_from(g_split_root, wgs);
+
+    /*
+     * One pane left is not a split at all: that session fills the frame
+     * and the other tabs behave as they always have.
+     */
+    if (g_split_root && g_split_root->leaf) {
+        sfree(g_split_root);
+        g_split_root = NULL;
+    }
+}
+
+/*
+ * "Cancel Split Screen": throw the whole layout away and go back to
+ * showing the active session by itself, filling the frame. Every
+ * session that was on screen in a pane becomes an ordinary tab again.
+ */
+static void split_cancel(void)
+{
+    if (!g_split_root)
+        return;
+
+    split_free(g_split_root);
+    g_split_root = NULL;
+    tab_relayout();
+}
+
+/* Work out where each pane goes inside the frame's client area. */
+static void split_compute(struct split_pane *n, RECT r)
+{
+    RECT a = r, b = r;
+    int half;
+
+    if (n->leaf) {
+        n->rect = r;
+        return;
+    }
+
+    /*
+     * Panes are separated by the border each of them is inset by (see
+     * frame_term_target), so the slots themselves simply meet.
+     */
+    if (n->horizontal) {
+        half = (r.bottom - r.top) / 2;
+        if (half < 1)
+            half = 1;
+        a.bottom = r.top + half;
+        b.top = a.bottom;
+        if (b.top > r.bottom)
+            b.top = r.bottom;
+    } else {
+        half = (r.right - r.left) / 2;
+        if (half < 1)
+            half = 1;
+        a.right = r.left + half;
+        b.left = a.right;
+        if (b.left > r.right)
+            b.left = r.right;
+    }
+
+    split_compute(n->a, a);
+    split_compute(n->b, b);
+}
+
+/* Shrink a rectangle by `inset' on every side, without letting it
+ * collapse to nothing in a very small window. */
+static void split_inset_rect(RECT *rc, int inset)
+{
+    int w = rc->right - rc->left, h = rc->bottom - rc->top;
+
+    if (inset > (w - 2) / 2)
+        inset = (w - 2) / 2;
+    if (inset > (h - 2) / 2)
+        inset = (h - 2) / 2;
+    if (inset > 0)
+        InflateRect(rc, -inset, -inset);
+}
+
+/* Is the split view - rather than one session filling the frame - the
+ * thing on screen at the moment? */
+static bool split_view_active(void)
+{
+    return g_split_root && tab_active >= 0 && tab_active < tab_count &&
+        split_has_pane(tab_list[tab_active]);
+}
+
+/*
+ * The rectangle the frame wants a terminal window to occupy, in the
+ * frame's client coordinates. Normally that is the whole area below the
+ * tab strip; while the split view is on show, it is the slot that
+ * session has been given, inset slightly so that the frame's background
+ * shows as a border around it.
+ *
+ * Returns false when the frame has no place for this window at all:
+ * either it cannot hold it (it is minimised, or has been shrunk below
+ * the tab strip), or the split view is on show and the session has no
+ * pane, in which case the window stays hidden and untouched.
+ */
+static bool frame_term_target(WinGuiSeat *wgs, RECT *rc)
+{
+    RECT fr;
+    int sh;
+
+    if (!tab_frame_hwnd || !wgs)
+        return false;
+
+    GetClientRect(tab_frame_hwnd, &fr);
+    sh = tab_strip_height();
+    if (fr.right - fr.left <= 0 || fr.bottom - sh <= 0)
+        return false;
+
+    if (g_split_root) {
+        RECT area;
+        struct split_pane *pane;
+
+        /*
+         * Work the pane rectangles out afresh: this is called from the
+         * terminal windows' own sizing code, which can run before the
+         * next tab_relayout has refreshed them.
+         */
+        area.left = 0;
+        area.top = sh;
+        area.right = fr.right;
+        area.bottom = fr.bottom;
+        split_compute(g_split_root, area);
+
+        pane = split_find_leaf(g_split_root, wgs);
+        if (pane) {
+            *rc = pane->rect;
+            split_inset_rect(rc, tab_scale(SPLIT_BORDER));
+            return true;
+        }
+
+        /* In the split view only its panes are on screen. */
+        if (split_view_active())
+            return false;
+    }
+
+    rc->left = 0;
+    rc->top = sh;
+    rc->right = fr.right;
+    rc->bottom = fr.bottom;
+    return true;
+}
+
+/*
+ * The slot (a pane's full rectangle, its border included) of the pane
+ * showing `wgs', if the split view is on show and `wgs' has a pane.
+ * Every pane's window is inset inside its slot, leaving the frame's
+ * background showing as a border around it.
+ */
+static bool split_pane_slot(WinGuiSeat *wgs, RECT *rc)
+{
+    RECT fr;
+    int sh;
+
+    if (!split_view_active() || !tab_frame_hwnd || !wgs)
+        return false;
+
+    GetClientRect(tab_frame_hwnd, &fr);
+    sh = tab_strip_height();
+    if (fr.right - fr.left <= 0 || fr.bottom - sh <= 0)
+        return false;
+
+    {
+        RECT area;
+        struct split_pane *pane;
+
+        area.left = 0;
+        area.top = sh;
+        area.right = fr.right;
+        area.bottom = fr.bottom;
+        split_compute(g_split_root, area);
+
+        pane = split_find_leaf(g_split_root, wgs);
+        if (!pane)
+            return false;
+        *rc = pane->rect;
+    }
+    return true;
+}
+
+/*
+ * The slot of the pane showing the active session, if the split view is
+ * on show. The frame paints the ring between the slot and the inset
+ * window in the highlight colour, marking the pane the keyboard is in.
+ */
+static bool split_active_pane_outer(RECT *rc)
+{
+    if (!split_view_active() || tab_active < 0 || tab_active >= tab_count)
+        return false;
+    return split_pane_slot(tab_list[tab_active], rc);
+}
+
+/* The pane whose slot contains a point in the frame's client coordinates. */
+static struct split_pane *split_pane_at_point(struct split_pane *n, POINT pt)
+{
+    if (!n)
+        return NULL;
+    if (n->leaf)
+        return PtInRect(&n->rect, pt) ? n : NULL;
+    {
+        struct split_pane *r = split_pane_at_point(n->a, pt);
+        return r ? r : split_pane_at_point(n->b, pt);
+    }
+}
+
+/*
+ * The session whose pane is under a point in screen coordinates, or
+ * NULL if there is no pane there.
+ */
+static WinGuiSeat *split_pane_at_screen(POINT pt)
+{
+    RECT fr, area;
+    int sh;
+    struct split_pane *pane;
+
+    if (!split_view_active() || !tab_frame_hwnd || !g_split_root)
+        return NULL;
+
+    GetClientRect(tab_frame_hwnd, &fr);
+    sh = tab_strip_height();
+    if (fr.right - fr.left <= 0 || fr.bottom - sh <= 0)
+        return NULL;
+
+    area.left = 0;
+    area.top = sh;
+    area.right = fr.right;
+    area.bottom = fr.bottom;
+    split_compute(g_split_root, area);
+
+    ScreenToClient(tab_frame_hwnd, &pt);
+    pane = split_pane_at_point(g_split_root, pt);
+    return pane ? pane->wgs : NULL;
+}
+
+/*
+ * Exchange the places of the panes showing `a' and `b'. The leaf nodes
+ * stay where they are in the layout tree, so each session simply takes
+ * over the other's rectangle (and the other's place in any nested
+ * split).
+ */
+static bool split_swap_panes(WinGuiSeat *a, WinGuiSeat *b)
+{
+    struct split_pane *la, *lb;
+
+    if (!g_split_root || !a || !b || a == b)
+        return false;
+    la = split_find_leaf(g_split_root, a);
+    lb = split_find_leaf(g_split_root, b);
+    if (!la || !lb || la == lb)
+        return false;
+    la->wgs = b;
+    lb->wgs = a;
+    return true;
+}
+
+/*
+ * Dragging a pane onto another one to swap their places.
+ *
+ * A left-button drag inside a pane is the terminal's own text selection
+ * for as long as the pointer stays in that pane. As soon as the pointer
+ * is over a different pane of the split screen, the drag turns into a
+ * pane move: the selection is cancelled, the destination pane is marked,
+ * and releasing the button swaps the two panes. Escape (or losing the
+ * mouse capture) abandons the move.
+ */
+static bool g_pane_drag_active = false;
+static WinGuiSeat *g_pane_drag_src = NULL;   /* the pane being moved */
+static WinGuiSeat *g_pane_drag_over = NULL;  /* pane under the pointer */
+static HWND g_pane_drag_hwnd = NULL;         /* window holding the mouse */
+
+/*
+ * Called for each mouse move while the left button is held in the
+ * terminal of pane `wgs': if the pointer has crossed into another pane,
+ * start (or continue) a pane drag and say so.
+ */
+static bool pane_drag_check(WinGuiSeat *wgs)
+{
+    POINT pt;
+    WinGuiSeat *over;
+
+    if (!split_view_active() || !wgs)
+        return false;
+    GetCursorPos(&pt);
+    over = split_pane_at_screen(pt);
+    if (!over || over == wgs)
+        return false;              /* still over the pane we started in */
+
+    if (!g_pane_drag_active) {
+        term_cancel_selection_drag(wgs->term);
+        g_pane_drag_active = true;
+        g_pane_drag_src = wgs;
+        g_pane_drag_hwnd = wgs->term_hwnd;
+    }
+    if (g_pane_drag_over != over) {
+        g_pane_drag_over = over;
+        if (tab_frame_hwnd)
+            InvalidateRect(tab_frame_hwnd, NULL, FALSE);
+    }
+    SetCursor(LoadCursor(NULL, IDC_SIZEALL));
+    return true;
+}
+
+/* Follow the pointer while a pane drag is in progress. */
+static void pane_drag_update(void)
+{
+    POINT pt;
+    WinGuiSeat *over;
+
+    if (!g_pane_drag_active)
+        return;
+    GetCursorPos(&pt);
+    over = split_pane_at_screen(pt);
+    if (over == g_pane_drag_src)
+        over = NULL;
+    if (over != g_pane_drag_over) {
+        g_pane_drag_over = over;
+        if (tab_frame_hwnd)
+            InvalidateRect(tab_frame_hwnd, NULL, FALSE);
+    }
+    if (over)
+        SetCursor(LoadCursor(NULL, IDC_SIZEALL));
+}
+
+/* Finish (or abandon) a pane drag; returns true if the panes swapped. */
+static bool pane_drag_end(bool drop)
+{
+    bool swapped = false;
+
+    if (!g_pane_drag_active)
+        return false;
+    if (drop && g_pane_drag_over && g_pane_drag_src &&
+        g_pane_drag_over != g_pane_drag_src)
+        swapped = split_swap_panes(g_pane_drag_src, g_pane_drag_over);
+
+    g_pane_drag_active = false;
+    g_pane_drag_src = NULL;
+    g_pane_drag_over = NULL;
+    g_pane_drag_hwnd = NULL;
+
+    if (swapped)
+        tab_relayout();
+    else if (tab_frame_hwnd)
+        InvalidateRect(tab_frame_hwnd, NULL, FALSE);
+    return swapped;
+}
+
+/*
+ * The session the split dialogue handed back, and the direction the
+ * menu item that opened it asked for. Both are set up before the box is
+ * shown and read after it returns.
+ */
+static WinGuiSeat *g_split_choice = NULL;
+static bool g_split_horizontal = false;
+
+/*
+ * Sessions that can be put in a new pane: the ones that are not in one
+ * already (a session never appears twice), other than the active one,
+ * whose pane is the one being divided.
+ */
+static bool split_candidate(WinGuiSeat *wgs)
+{
+    return !split_has_pane(wgs) &&
+        !(tab_active >= 0 && tab_active < tab_count &&
+          tab_list[tab_active] == wgs);
+}
+
+static int split_candidate_count(void)
+{
+    int n = 0;
+
+    for (int i = 0; i < tab_count; i++)
+        if (split_candidate(tab_list[i]))
+            n++;
+    return n;
+}
+
+/*
+ * The box that picks the session for the new pane. It offers the tab
+ * strip's own captions, so the numbers it shows are the numbers the
+ * user types at Ctrl+<digit> and sees on the strip.
+ */
+static INT_PTR CALLBACK SplitSelProc(HWND hwnd, UINT msg,
+                                     WPARAM wParam, LPARAM lParam)
+{
+    switch (msg) {
+      case WM_INITDIALOG: {
+        HWND list = GetDlgItem(hwnd, IDC_SPLIT_LIST);
+        wchar_t *text;
+
+        text = i18n_lookup_w("Split Screen");
+        if (text) {
+            SetWindowTextW(hwnd, text);
+            sfree(text);
+        }
+        text = i18n_lookup_w("Choose a session for the new pane:");
+        if (text) {
+            SetDlgItemTextW(hwnd, IDC_SPLIT_LABEL, text);
+            sfree(text);
+        }
+
+        for (int i = 0; i < tab_count; i++) {
+            wchar_t label[1024];
+            LRESULT pos;
+
+            if (!split_candidate(tab_list[i]))
+                continue;
+            tab_label(i, label, lenof(label));
+            pos = SendMessageW(list, LB_ADDSTRING, 0, (LPARAM)label);
+            if (pos != LB_ERR)
+                SendMessageW(list, LB_SETITEMDATA, pos,
+                             (LPARAM)tab_list[i]);
+        }
+        if (SendMessage(list, LB_GETCOUNT, 0, 0) > 0)
+            SendMessage(list, LB_SETCURSEL, 0, 0);
+        return 1;
+      }
+
+      case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+          case IDOK: {
+            HWND list = GetDlgItem(hwnd, IDC_SPLIT_LIST);
+            LRESULT sel = SendMessage(list, LB_GETCURSEL, 0, 0);
+            WinGuiSeat *w = NULL;
+
+            if (sel != LB_ERR)
+                w = (WinGuiSeat *)SendMessage(list, LB_GETITEMDATA, sel, 0);
+            /*
+             * The session may have ended while the box was up: its
+             * window is destroyed and its tab removed, so there is
+             * nothing left to put in the new pane.
+             */
+            if (!w || tab_find(w) < 0)
+                return 0;
+            g_split_choice = w;
+            EndDialog(hwnd, 1);
+            return 0;
+          }
+          case IDC_SPLIT_LIST:
+            if (HIWORD(wParam) == LBN_DBLCLK)
+                SendMessage(hwnd, WM_COMMAND, IDOK, 0);
+            return 0;
+          case IDCANCEL:
+            EndDialog(hwnd, 0);
+            return 0;
+        }
+        return 0;
+
+      case WM_CLOSE:
+        EndDialog(hwnd, 0);
+        return 0;
+    }
+    return 0;
+}
+
+/*
+ * Divide the active session's pane, putting `newseat' to its right (or
+ * below it). The pane being divided may be the whole display area, when
+ * there is no split at all, or any pane of an existing split: only that
+ * pane's rectangle is halved, so a split of a split nests naturally.
+ */
+static void split_pane_active(WinGuiSeat *newseat, bool horizontal)
+{
+    WinGuiSeat *cur;
+
+    if (tab_active < 0 || tab_active >= tab_count || !newseat)
+        return;
+    cur = tab_list[tab_active];
+
+    if (!g_split_root || !split_insert(g_split_root, cur, newseat,
+                                       horizontal)) {
+        /*
+         * There is no pane to divide: either no split exists at all, or
+         * the active session is not part of the current one, in which
+         * case it is filling the frame on its own and the whole display
+         * area is its pane. Either way, start a fresh layout.
+         */
+        split_free(g_split_root);
+        g_split_root = split_node_new(horizontal, split_leaf_new(cur),
+                                      split_leaf_new(newseat));
+    }
+
+    tab_relayout();
+}
+
+/*
+ * Menu entry point for "Split Left/Right..." and "Split Top/Bottom...":
+ * ask which session to put in the new pane, then divide the active
+ * session's pane with it.
+ */
+static void open_split_dialog(bool horizontal)
+{
+    if (tab_active < 0 || tab_active >= tab_count || !tab_frame_hwnd)
+        return;
+
+    if (split_candidate_count() <= 0) {
+        message_box_i18n(tab_frame_hwnd,
+                         "There is no other session to show in the new "
+                         "pane.", "PuTTY", MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+
+    g_split_choice = NULL;
+    g_split_horizontal = horizontal;
+
+    EnableWindow(tab_frame_hwnd, 0);
+    DialogBox(hinst, MAKEINTRESOURCE(IDD_SPLITBOX), tab_frame_hwnd,
+              SplitSelProc);
+    EnableWindow(tab_frame_hwnd, 1);
+    SetActiveWindow(tab_frame_hwnd);
+
+    if (g_split_choice)
+        split_pane_active(g_split_choice, g_split_horizontal);
+    g_split_choice = NULL;
+
+    /*
+     * Closing the box leaves the keyboard focus on the frame, which
+     * ignores the tab shortcuts; give it back to the session, as the
+     * Preferences box does.
+     */
+    if (tab_active >= 0 && tab_active < tab_count && tab_list[tab_active])
+        SetFocus(tab_list[tab_active]->term_hwnd);
+}
+
+/*
+ * One of the panes has just been given the keyboard focus (the user
+ * clicked in it, say). Keep the tab strip pointing at the session now in
+ * use, and the frame's caption with it, without disturbing the layout:
+ * the split view the pane belongs to stays as it is.
+ */
+static void frame_pane_focused(WinGuiSeat *wgs)
+{
+    int idx;
+
+    if (!g_split_root || !tab_frame_hwnd || !wgs || !split_has_pane(wgs))
+        return;
+
+    idx = tab_find(wgs);
+    if (idx < 0 || idx == tab_active)
+        return;
+
+    tab_active = idx;
+    frame_set_title(wgs);
+    frame_update_xfer_menu();
+    InvalidateRect(tab_frame_hwnd, NULL, true);
+}
+
 static void tab_relayout(void)
 {
     int cw, ch, sh;
+    bool tiled;
     RECT fr;
 
     if (!tab_frame_hwnd)
@@ -1660,12 +2371,39 @@ static void tab_relayout(void)
     if (ch - sh <= 0)
         return;
 
-    for (int i = 0; i < tab_count; i++) {
-        WinGuiSeat *w = tab_list[i];
-        ShowWindow(w->term_hwnd, i == tab_active ? SW_SHOW : SW_HIDE);
-        SetWindowPos(w->term_hwnd, i == tab_active ? HWND_TOP : NULL,
-                     0, sh, cw, ch - sh,
-                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    /*
+     * The split view is on show while the active session has a pane of
+     * its own. Activating a tab that is not part of the split shows
+     * that session by itself, filling the frame, exactly as it would if
+     * there were no split at all.
+     */
+    tiled = split_view_active();
+
+    if (tiled) {
+        for (int i = 0; i < tab_count; i++) {
+            WinGuiSeat *w = tab_list[i];
+            RECT r;
+
+            if (!split_find_leaf(g_split_root, w)) {
+                ShowWindow(w->term_hwnd, SW_HIDE);
+                continue;
+            }
+            /* Place it before showing it, so a pane coming back does not
+             * flash at its old size. */
+            if (frame_term_target(w, &r))
+                SetWindowPos(w->term_hwnd, NULL, r.left, r.top,
+                             r.right - r.left, r.bottom - r.top,
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+            ShowWindow(w->term_hwnd, SW_SHOW);
+        }
+    } else {
+        for (int i = 0; i < tab_count; i++) {
+            WinGuiSeat *w = tab_list[i];
+            ShowWindow(w->term_hwnd, i == tab_active ? SW_SHOW : SW_HIDE);
+            SetWindowPos(w->term_hwnd, i == tab_active ? HWND_TOP : NULL,
+                         0, sh, cw, ch - sh,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+        }
     }
     InvalidateRect(tab_frame_hwnd, NULL, true);
 }
@@ -2694,14 +3432,39 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
       case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
-        RECT fr, strip;
+        RECT fr;
         GetClientRect(hwnd, &fr);
-        strip.left = 0; strip.top = 0;
-        strip.right = fr.right;
-        strip.bottom = tab_strip_height();
-        if (strip.bottom > fr.bottom)
-            strip.bottom = fr.bottom;
-        FillRect(hdc, &strip, GetSysColorBrush(COLOR_BTNFACE));
+        /*
+         * Paint the whole client area, not just the tab strip: the
+         * strips of background left between the panes of a split
+         * screen are part of this window, and the terminals are clipped
+         * out of it (WS_CLIPCHILDREN), so this cannot paint over them.
+         */
+        FillRect(hdc, &fr, GetSysColorBrush(COLOR_BTNFACE));
+
+        /*
+         * Mark the pane belonging to the active session: every pane's
+         * terminal window is inset inside its slot, so filling the slot
+         * in the highlight colour shows as a border around that one (the
+         * terminal itself is clipped out of this window's painting).
+         */
+        {
+            RECT ring;
+
+            if (split_active_pane_outer(&ring))
+                FillRect(hdc, &ring, GetSysColorBrush(COLOR_HIGHLIGHT));
+        }
+
+        /*
+         * While a pane is being dragged over another one to swap their
+         * places, mark the pane it would swap with in the same way.
+         */
+        if (g_pane_drag_active && g_pane_drag_over) {
+            RECT ring;
+
+            if (split_pane_slot(g_pane_drag_over, &ring))
+                FillRect(hdc, &ring, GetSysColorBrush(COLOR_HIGHLIGHT));
+        }
 
         /*
          * Draw from the rectangles worked out by tab_update_layout (so
@@ -3003,7 +3766,20 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
       case WM_INITMENUPOPUP:
         if ((HMENU)wParam == frame_savedsess_menu)
             frame_build_saved_menu();
-        else if ((HMENU)wParam == frame_tab_menu) {
+        else if ((HMENU)wParam == GetSystemMenu(hwnd, false)) {
+            /*
+             * A split needs another session to put in the new pane, so
+             * these are greyed out while there is none: the last tab of
+             * all, or every other tab already showing in a pane.
+             */
+            DWORD flags = split_candidate_count() > 0 ?
+                MF_ENABLED : MF_GRAYED;
+
+            EnableMenuItem((HMENU)wParam, IDM_SPLIT_LR,
+                           MF_BYCOMMAND | flags);
+            EnableMenuItem((HMENU)wParam, IDM_SPLIT_TB,
+                           MF_BYCOMMAND | flags);
+        } else if ((HMENU)wParam == frame_tab_menu) {
             /*
              * Reconnect makes sense only for a session whose
              * connection has gone down, so enable it just when the
@@ -3036,6 +3812,14 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
             }
             EnableMenuItem((HMENU)wParam, IDM_DUPCHANNEL, MF_BYCOMMAND |
                            (candup ? MF_ENABLED : MF_GRAYED));
+            /*
+             * Cancelling the split screen is offered only for a tab
+             * that is on screen as one of its panes: the tab clicked to
+             * open this menu has already been made the active one, so
+             * this is exactly the split's own tabs.
+             */
+            EnableMenuItem((HMENU)wParam, IDM_SPLIT_OFF, MF_BYCOMMAND |
+                           (split_view_active() ? MF_ENABLED : MF_GRAYED));
             /* File transfer reuses the active session's SSH connection. */
             frame_update_xfer_menu();
         }
@@ -3068,6 +3852,23 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
          */
         if (sc >= 0xF000)
             return DefWindowProcW(hwnd, message, wParam, lParam);
+
+        /*
+         * Splitting the active session's pane: either of these puts the
+         * session chosen in the box beside the active one, to its right
+         * or below it. The frame's menu is the only place they are
+         * offered, so they act on the frame as a whole.
+         */
+        if ((wParam & ~0xF) == IDM_SPLIT_LR ||
+            (wParam & ~0xF) == IDM_SPLIT_TB) {
+            open_split_dialog((wParam & ~0xF) == IDM_SPLIT_TB);
+            return 0;
+        }
+        /* "Cancel Split Screen", from the tab strip's context menu. */
+        if ((wParam & ~0xF) == IDM_SPLIT_OFF) {
+            split_cancel();
+            return 0;
+        }
 
         if ((wParam & ~0xF) == IDM_NEWSESS) {
             open_new_session_dialog();
@@ -3373,6 +4174,14 @@ static void frame_build_menu(void)
     AppendMenu(sm, MF_SEPARATOR, 0, 0);
     menu_add(sm, MF_ENABLED, IDM_FULLSCREEN, "&Full Screen");
     AppendMenu(sm, MF_SEPARATOR, 0, 0);
+    /*
+     * Split screen. Both items divide the pane of the active session,
+     * which is the whole window when nothing is split yet, so a pane of
+     * an existing split can itself be split again.
+     */
+    menu_add(sm, MF_ENABLED, IDM_SPLIT_LR, "Split &Left/Right...");
+    menu_add(sm, MF_ENABLED, IDM_SPLIT_TB, "Split &Top/Bottom...");
+    AppendMenu(sm, MF_SEPARATOR, 0, 0);
     menu_add(sm, MF_ENABLED, IDM_PREFERENCES, "&Preferences...");
     AppendMenu(sm, MF_SEPARATOR, 0, 0);
     if (has_help())
@@ -3394,6 +4203,10 @@ static void frame_build_menu(void)
     /* Enabled on demand in WM_INITMENUPOPUP: only when the selected
      * session is a live SSH connection it can share. */
     menu_add(frame_tab_menu, MF_GRAYED, IDM_DUPCHANNEL, "Duplicate channel");
+    /* Enabled on demand in WM_INITMENUPOPUP: only for a tab that is one
+     * of the panes of the split screen currently on show. */
+    menu_add(frame_tab_menu, MF_GRAYED, IDM_SPLIT_OFF,
+             "Cancel &Split Screen");
     /*
      * File transfer sits in the menu itself rather than in a submenu,
      * and is enabled on demand in WM_INITMENUPOPUP, because both
@@ -5061,36 +5874,58 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
          */
         return DefWindowProc(hwnd, message, wParam, lParam);
 
+    /*
+     * A pane drag (see pane_drag_check) owns the mouse until the button
+     * is released: keep the messages that drive it away from the
+     * terminal, so the drag neither selects text nor sends mouse events
+     * to the session.
+     */
+    if (g_pane_drag_active && g_pane_drag_hwnd == hwnd) {
+        if (message == WM_MOUSEMOVE) {
+            pane_drag_update();
+            return 0;
+        }
+        if (message == WM_LBUTTONUP) {
+            pane_drag_end(true);
+            if (GetCapture() == hwnd)
+                ReleaseCapture();
+            return 0;
+        }
+        if (message == WM_CAPTURECHANGED || message == WM_CANCELMODE) {
+            pane_drag_end(false);
+            return 0;
+        }
+        if (message == WM_KEYDOWN && wParam == VK_ESCAPE) {
+            pane_drag_end(false);
+            if (GetCapture() == hwnd)
+                ReleaseCapture();
+            return 0;
+        }
+    }
+
     switch (message) {
       case WM_CREATE:
         break;
       case WM_WINDOWPOSCHANGING: {
         /*
-         * Tab child windows must always stay pinned to the area below
-         * the tab strip and fill the frame's client area. Ignore any
-         * (programmatic or system) attempt to move or resize them
-         * independently of the frame, so they can never drift away
-         * from the tab panel.
+         * Tab child windows must always stay pinned where the frame
+         * wants them: below the tab strip filling the frame's client
+         * area, or in their own rectangle while a split screen is on
+         * show. Ignore any (programmatic or system) attempt to move or
+         * resize them independently of the frame, so they can never
+         * drift away from the layout the frame is displaying.
          */
         WINDOWPOS *wp = (WINDOWPOS *)lParam;
         if (GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CHILD) {
-            RECT fr;
-            int sh, cw, ch;
+            RECT target;
 
-            GetClientRect(tab_frame_hwnd, &fr);
-            sh = tab_strip_height();
-            cw = fr.right - fr.left;
-            ch = fr.bottom - fr.top - sh;
-
-            /* Only pin the child while the frame can actually hold it;
-             * when the frame is minimised (or shrunk below the tab
-             * strip) leave the child as it is rather than forcing it to
-             * a degenerate size. */
-            if (cw > 0 && ch > 0) {
-                wp->x = 0;
-                wp->y = sh;
-                wp->cx = cw;
-                wp->cy = ch;
+            /* Leave the child as it is while the frame cannot hold it
+             * (minimised, or shrunk below the tab strip). */
+            if (frame_term_target(wgs, &target)) {
+                wp->x = target.left;
+                wp->y = target.top;
+                wp->cx = target.right - target.left;
+                wp->cy = target.bottom - target.top;
                 wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
             }
         }
@@ -5121,12 +5956,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
       case WM_DESTROY:
 
         show_mouseptr(wgs, true);
+        if (g_pane_drag_active && g_pane_drag_hwnd == wgs->term_hwnd)
+            pane_drag_end(false);
         {
             int idx = tab_find(wgs);
             if (idx >= 0) {
                 for (int i = idx; i < tab_count - 1; i++)
                     tab_list[i] = tab_list[i + 1];
                 tab_count--;
+                /*
+                 * If this session occupied a pane, take that pane out of
+                 * the split layout before the surviving tabs are laid
+                 * out again: its neighbour takes the space over, and a
+                 * split left with nothing but one pane stops being a
+                 * split at all.
+                 */
+                split_remove(wgs);
                 /*
                  * Any tab that was reusing this session's connection
                  * has lost it along with the session: the listening
@@ -5166,6 +6011,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                      * so skip it and just clean up. */
                     if (!g_closing_all)
                         tab_activate(tab_active);
+                } else {
+                    /*
+                     * The last tab has gone. Leave the frame - and with
+                     * it the program - running: its now empty tab strip
+                     * still offers the "+" button (and the frame's
+                     * menus) for opening another session. Quitting is
+                     * left to closing the frame itself.
+                     */
+                    tab_active = -1;
+                    if (g_split_root) {
+                        split_free(g_split_root);
+                        g_split_root = NULL;
+                    }
+                    if (!g_closing_all) {
+                        frame_reset_title();
+                        tab_relayout();
+                    }
                 }
 
                 /*
@@ -5185,10 +6047,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                 }
             }
             wgs_cleanup(wgs);
-            if (tab_count == 0 && !g_quitting) {
-                g_quitting = true;
-                PostQuitMessage(0);
-            }
         }
         return 0;
       case WM_INITMENUPOPUP:
@@ -5607,6 +6465,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
       case WM_LBUTTONUP:
       case WM_MBUTTONUP:
       case WM_RBUTTONUP:
+        /*
+         * Clicking in a pane of a split screen makes that pane's session
+         * the active one, so the tab strip and the highlighted pane
+         * border follow the pane the user is working in. (The same
+         * happens when a pane is given the keyboard focus; doing it here
+         * as well covers clicks in a pane that already had it.)
+         */
+        if (message == WM_LBUTTONDOWN || message == WM_MBUTTONDOWN ||
+            message == WM_RBUTTONDOWN)
+            frame_pane_focused(wgs);
         if (message == WM_RBUTTONDOWN &&
             ((wParam & MK_CONTROL) ||
              (conf_get_int(wgs->conf, CONF_mouse_is_xterm) == MOUSE_WINDOWS))) {
@@ -5741,6 +6609,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
          * number noise.
          */
         noise_ultralight(NOISE_SOURCE_MOUSEPOS, lParam);
+
+        /*
+         * A left-button drag that has left the pane it started in and
+         * entered another pane of a split screen is a pane move, not a
+         * text selection: hand it to the pane drag (which will swap the
+         * two panes if the button is released there) instead of feeding
+         * it to the terminal.
+         */
+        if ((wParam & MK_LBUTTON) && GetCapture() == hwnd &&
+            split_view_active() && pane_drag_check(wgs))
+            return 0;
 
         if (wParam & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON) &&
             GetCapture() == hwnd) {
@@ -5892,6 +6771,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         flash_window(wgs, 0);               /* stop */
         wgs->compose_state = 0;
         term_update(wgs->term);
+        /* Using a pane of a split screen makes that pane's session the
+         * active one, so the tab strip and the frame's caption follow
+         * the pane the user is typing into. */
+        frame_pane_focused(wgs);
         break;
       case WM_KILLFOCUS:
         show_mouseptr(wgs, true);
