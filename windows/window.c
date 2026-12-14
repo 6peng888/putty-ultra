@@ -64,6 +64,18 @@
 #define IDM_SPLIT_OFF 0x0240     /* cancel the split screen */
 #define IDM_BATCHINPUT 0x0250    /* toggle the batch input panel */
 
+/*
+ * Ids for the "+" button's right-click menu, which offers the saved
+ * sessions twice (once per split direction). Selecting one opens that
+ * saved session and immediately splits the active session's pane with
+ * it. Each range holds MENU_SPLITS_MAX sessions.
+ */
+#define IDM_SPLITS_LR_MIN 0x6000 /* saved session, split left/right */
+#define IDM_SPLITS_TB_MIN 0x7000 /* saved session, split top/bottom */
+#define IDM_SPLITS_MAX   0x8000
+#define MENU_SPLITS_MAX ((IDM_SPLITS_MAX - IDM_SPLITS_LR_MIN) / \
+                         MENU_SAVED_STEP)
+
 #define IDM_SPECIAL_MIN 0x0400
 #define IDM_SPECIAL_MAX 0x0800
 
@@ -2580,33 +2592,42 @@ static INT_PTR CALLBACK SplitSelProc(HWND hwnd, UINT msg,
 }
 
 /*
- * Divide the active session's pane, putting `newseat' to its right (or
+ * Divide the pane showing `target', putting `newseat' to its right (or
  * below it). The pane being divided may be the whole display area, when
  * there is no split at all, or any pane of an existing split: only that
  * pane's rectangle is halved, so a split of a split nests naturally.
  */
-static void split_pane_active(WinGuiSeat *newseat, bool horizontal)
+static void split_pane_of(WinGuiSeat *target, WinGuiSeat *newseat,
+                          bool horizontal)
 {
-    WinGuiSeat *cur;
-
-    if (tab_active < 0 || tab_active >= tab_count || !newseat)
+    if (!target || !newseat)
         return;
-    cur = tab_list[tab_active];
 
-    if (!g_split_root || !split_insert(g_split_root, cur, newseat,
+    if (!g_split_root || !split_insert(g_split_root, target, newseat,
                                        horizontal)) {
         /*
          * There is no pane to divide: either no split exists at all, or
-         * the active session is not part of the current one, in which
+         * the target session is not part of the current one, in which
          * case it is filling the frame on its own and the whole display
          * area is its pane. Either way, start a fresh layout.
          */
         split_free(g_split_root);
-        g_split_root = split_node_new(horizontal, split_leaf_new(cur),
+        g_split_root = split_node_new(horizontal, split_leaf_new(target),
                                       split_leaf_new(newseat));
     }
 
     tab_relayout();
+}
+
+/*
+ * Divide the active session's pane, putting `newseat' to its right (or
+ * below it).
+ */
+static void split_pane_active(WinGuiSeat *newseat, bool horizontal)
+{
+    if (tab_active < 0 || tab_active >= tab_count)
+        return;
+    split_pane_of(tab_list[tab_active], newseat, horizontal);
 }
 
 /*
@@ -3180,7 +3201,8 @@ struct saved_menu_item {
     int rank;         /* position in the saved order */
 };
 
-static void build_saved_menu_level(HMENU menu, const char *prefix,
+static void build_saved_menu_level(HMENU menu, UINT id_base,
+                                   const char *prefix,
                                    const struct saved_order *so,
                                    int *emitted, int limit)
 {
@@ -3252,7 +3274,8 @@ static void build_saved_menu_level(HMENU menu, const char *prefix,
             HMENU sub = CreatePopupMenu();
             char *text;
 
-            build_saved_menu_level(sub, items[i].path, so, emitted, limit);
+            build_saved_menu_level(sub, id_base, items[i].path, so,
+                                   emitted, limit);
             if (!GetMenuItemCount(sub)) {
                 /* Everything in it was past the menu's size limit. */
                 DestroyMenu(sub);
@@ -3263,7 +3286,7 @@ static void build_saved_menu_level(HMENU menu, const char *prefix,
             sfree(text);
         } else if (*emitted < limit) {
             AppendMenu(menu, MF_ENABLED,
-                       IDM_SAVED_MIN + (items[i].index - 1) * MENU_SAVED_STEP,
+                       id_base + (items[i].index - 1) * MENU_SAVED_STEP,
                        label);
             (*emitted)++;
         }
@@ -3274,7 +3297,8 @@ static void build_saved_menu_level(HMENU menu, const char *prefix,
     sfree(items);
 }
 
-static void build_savedsess_menu(HMENU menu)
+static void build_savedsess_menu_base(HMENU menu, UINT id_base,
+                                      int max_entries)
 {
     struct saved_order so;
     int emitted = 0, limit;
@@ -3283,22 +3307,27 @@ static void build_savedsess_menu(HMENU menu)
         continue;
 
     if (sesslist.nsessions <= 1) {
-        AppendMenu(menu, MF_GRAYED, IDM_SAVED_MIN, "(No sessions)");
+        AppendMenu(menu, MF_GRAYED, id_base, "(No sessions)");
         return;
     }
 
     /*
-     * MENU_SAVED_STEP spaces the ids out, so only so many sessions fit
-     * in the range IDM_SAVED_MIN .. IDM_SAVED_MAX. The first ones in
+     * The id space is spaced out by MENU_SAVED_STEP, so only so many
+     * sessions fit in the range given by the caller. The first ones in
      * display order are the ones to keep.
      */
     limit = sesslist.nsessions - 1;
-    if (limit > MENU_SAVED_MAX)
-        limit = MENU_SAVED_MAX;
+    if (limit > max_entries)
+        limit = max_entries;
 
     saved_order_load(&so);
-    build_saved_menu_level(menu, "", &so, &emitted, limit);
+    build_saved_menu_level(menu, id_base, "", &so, &emitted, limit);
     saved_order_free(&so);
+}
+
+static void build_savedsess_menu(HMENU menu)
+{
+    build_savedsess_menu_base(menu, IDM_SAVED_MIN, MENU_SAVED_MAX);
 }
 
 static void frame_build_saved_menu(void)
@@ -3346,6 +3375,87 @@ static void frame_popup_saved_menu(HWND owner)
                          pt.x, pt.y, 0, owner, NULL);
     if (cmd)
         SendMessage(owner, WM_SYSCOMMAND, cmd, 0);
+}
+
+/*
+ * Pop up the "+" button's right-click menu: "Split Left/Right" and
+ * "Split Top/Bottom", each carrying the same saved-session list as the
+ * "+" button's left-click menu. Picking a session opens it in a new tab
+ * and immediately splits the pane of the session that was active when
+ * the menu was opened, putting the new session beside it (to its right,
+ * or below it).
+ */
+static void frame_popup_split_menu(HWND owner)
+{
+    HMENU menu, sub_lr, sub_tb;
+    POINT pt;
+    UINT cmd;
+    WinGuiSeat *prev_active = frame_current_seat();
+
+    get_sesslist(&sesslist, false);
+    get_sesslist(&sesslist, true);
+
+    sub_lr = CreatePopupMenu();
+    sub_tb = CreatePopupMenu();
+    build_savedsess_menu_base(sub_lr, IDM_SPLITS_LR_MIN, MENU_SPLITS_MAX);
+    build_savedsess_menu_base(sub_tb, IDM_SPLITS_TB_MIN, MENU_SPLITS_MAX);
+
+    menu = CreatePopupMenu();
+    menu_add(menu, MF_POPUP | MF_ENABLED, (UINT_PTR)sub_lr,
+             "Split &Left/Right...");
+    menu_add(menu, MF_POPUP | MF_ENABLED, (UINT_PTR)sub_tb,
+             "Split &Top/Bottom...");
+
+    if (prev_active)
+        show_mouseptr(prev_active, true);   /* the menu needs a pointer */
+    GetCursorPos(&pt);
+    cmd = TrackPopupMenu(menu,
+                         TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON |
+                         TPM_RETURNCMD,
+                         pt.x, pt.y, 0, owner, NULL);
+    DestroyMenu(menu);                      /* takes the submenus with it */
+
+    if (!cmd)
+        return;
+
+    {
+        bool horizontal;
+        int p;
+
+        if (cmd >= IDM_SPLITS_LR_MIN && cmd < IDM_SPLITS_TB_MIN) {
+            horizontal = false;
+            p = (int)((cmd - IDM_SPLITS_LR_MIN) / MENU_SAVED_STEP);
+        } else if (cmd >= IDM_SPLITS_TB_MIN && cmd < IDM_SPLITS_MAX) {
+            horizontal = true;
+            p = (int)((cmd - IDM_SPLITS_TB_MIN) / MENU_SAVED_STEP);
+        } else {
+            return;
+        }
+
+        if (p + 1 < sesslist.nsessions) {
+            Conf *c = conf_new();
+            if (load_settings(sesslist.sessions[p + 1], c)) {
+                wchar_t *tab_name = tab_name_from_session(
+                    sesslist.sessions[p + 1]);
+                WinGuiSeat *newwgs;
+
+                prepare_session(c);
+                newwgs = new_session(c, tab_name, sesslist.sessions[p + 1]);
+                sfree(tab_name);
+
+                /*
+                 * Split the pane of the session that was active when the
+                 * menu was opened, with the new session beside it. (When
+                 * there was no active session at all, the new one simply
+                 * opens as an ordinary tab.)
+                 */
+                if (prev_active && newwgs)
+                    split_pane_of(prev_active, newwgs, horizontal);
+            } else {
+                conf_free(c);
+            }
+        }
+    }
 }
 
 /*
@@ -3934,9 +4044,9 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
             if (PtInRect(&g_plusrect, mpt(mx, my))) {
                 /*
                  * The "+" opens the list of saved sessions on a left
-                 * click, and the "new session" box on a right click.
-                 * The menu is held back until the button is released
-                 * (see WM_LBUTTONUP); the click is armed here.
+                 * click, and the split-by-saved-session menu on a right
+                 * click. The menu is held back until the button is
+                 * released (see WM_LBUTTONUP); the click is armed here.
                  */
                 g_plus_pressed = true;
                 SetCapture(hwnd);
@@ -4063,13 +4173,15 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
             return DefWindowProcW(hwnd, message, wParam, lParam);
 
         /*
-         * Right-clicking the "+" opens the configuration box for a new
-         * session, which is the deliberate, one-step-at-a-time way to
-         * start one; the left click is the shortcut to the list of
-         * sessions that already exist.
+         * Right-clicking the "+" pops up the split menu: "Split
+         * Left/Right" and "Split Top/Bottom", each listing the saved
+         * sessions. Picking one opens that session in a new tab and
+         * splits the pane of the session that was active, with the new
+         * session beside it. (The left click remains the shortcut to
+         * the plain list of saved sessions.)
          */
         if (PtInRect(&g_plusrect, mpt(mx, my))) {
-            open_new_session_dialog();
+            frame_popup_split_menu(hwnd);
             return 0;
         }
 
