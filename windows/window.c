@@ -54,6 +54,7 @@
 #define IDM_PASTE     0x01A0
 #define IDM_RECONNECT 0x01B0
 #define IDM_DUPCHANNEL 0x01C0
+#define IDM_PREFERENCES 0x01D0
 #define IDM_XFER_SFTP 0x01E0
 #define IDM_XFER_SCP  0x01F0     /* placeholder, not implemented yet */
 #define IDM_SPECIALSEP 0x0200
@@ -635,6 +636,10 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     /* Load the UI translation table (if the user has one) before any
      * menu or dialog is built. */
     i18n_init();
+
+    /* Application-wide preferences, likewise before the first menu is
+     * built and before any keystroke can be interpreted. */
+    gui_prefs_init();
 
     hinst = inst;
     hprev = prev;
@@ -1726,6 +1731,10 @@ static bool tab_switch_key(int vk)
 {
     int idx;
 
+    /* Can be switched off in the Preferences dialogue. */
+    if (!gui_prefs_get()->ctrl_digit_switch)
+        return false;
+
     if (vk < '1' || vk > '9')
         return false;
     if (!(GetKeyState(VK_CONTROL) & 0x8000) ||
@@ -1759,6 +1768,10 @@ static bool tab_switch_key(int vk)
  */
 static bool tab_close_key(int vk, LPARAM lParam)
 {
+    /* Can be switched off in the Preferences dialogue. */
+    if (!gui_prefs_get()->ctrl_shift_w_close)
+        return false;
+
     if (vk != 'W')
         return false;
     if (!(GetKeyState(VK_CONTROL) & 0x8000) ||
@@ -3060,6 +3073,18 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
             open_new_session_dialog();
             return 0;
         }
+        if ((wParam & ~0xF) == IDM_PREFERENCES) {
+            modal_preferences_box(tab_frame_hwnd);
+            /*
+             * Closing a modal dialogue leaves the keyboard focus on the
+             * frame, which ignores the tab shortcuts, so give it back to
+             * the session: a setting changed here has to be usable on
+             * the very next keystroke, without first clicking a tab.
+             */
+            if (tab_active >= 0 && tab_active < tab_count)
+                SetFocus(tab_list[tab_active]->term_hwnd);
+            return 0;
+        }
         if ((wParam & ~0xF) == IDM_DUPSESS) {
             if (tab_active >= 0) {
                 Conf *c = conf_copy(tab_list[tab_active]->conf);
@@ -3332,10 +3357,11 @@ static void frame_build_menu(void)
     /*
      * The title bar's system menu keeps only the commands that do not
      * act on one particular session: opening or picking sessions, the
-     * event log (which covers every session), full screen, help and
-     * About. Everything session-specific lives on the tab strip's
-     * context menu below, because it is the tab that identifies the
-     * session those commands apply to.
+     * event log (which covers every session), full screen, the
+     * application-wide preferences, help and About. Everything
+     * session-specific lives on the tab strip's context menu below,
+     * because it is the tab that identifies the session those commands
+     * apply to.
      */
     frame_savedsess_menu = CreateMenu();
     AppendMenu(sm, MF_SEPARATOR, 0, 0);
@@ -3346,6 +3372,8 @@ static void frame_build_menu(void)
     menu_add(sm, MF_ENABLED, IDM_SHOWLOG, "&Event Log");
     AppendMenu(sm, MF_SEPARATOR, 0, 0);
     menu_add(sm, MF_ENABLED, IDM_FULLSCREEN, "&Full Screen");
+    AppendMenu(sm, MF_SEPARATOR, 0, 0);
+    menu_add(sm, MF_ENABLED, IDM_PREFERENCES, "&Preferences...");
     AppendMenu(sm, MF_SEPARATOR, 0, 0);
     if (has_help())
         menu_add(sm, MF_ENABLED, IDM_HELP, "&Help");

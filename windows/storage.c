@@ -1351,6 +1351,153 @@ void write_expanded_folders(strbuf *data)
 }
 
 /* ======================================================================
+ * Application-wide preferences.
+ *
+ * These are settings of the program rather than of any session, so
+ * they get a file of their own in the same directory as the session
+ * arrangement files. The format is the same `keyword=value' text used
+ * elsewhere, one setting per line; anything unrecognised is ignored,
+ * so an older build simply keeps its defaults for settings a newer one
+ * has added.
+ * ====================================================================== */
+
+#define GUI_PREFS_FILE    "PuTTY\\.preferences"
+
+/*
+ * The version of the preferences file that the values in memory were
+ * read from (or written to). Comparing it with the file's current
+ * write time is how a change made in another window - or in another
+ * copy of PuTTY altogether - is noticed without re-reading the file on
+ * every keystroke.
+ */
+static FILETIME gui_prefs_stamp;
+static bool gui_prefs_stamp_valid = false;
+
+/* Fetch the preferences file's last write time, if it exists. */
+static bool gui_prefs_file_stamp(FILETIME *stamp)
+{
+    char *path = appdata_subpath(GUI_PREFS_FILE);
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    bool ok = false;
+
+    if (path) {
+        ok = GetFileAttributesEx(path, GetFileExInfoStandard, &fad) != 0;
+        if (ok)
+            *stamp = fad.ftLastWriteTime;
+        sfree(path);
+    }
+    return ok;
+}
+
+/* Set one preference from a `name=value' line. */
+static void gui_prefs_set_line(struct gui_prefs *prefs,
+                               const char *line, size_t len)
+{
+    const char *eq = memchr(line, '=', len);
+    size_t namelen;
+    bool value;
+
+    if (!eq)
+        return;
+
+    namelen = (size_t)(eq - line);
+    value = ((size_t)(eq + 1 - line) < len && eq[1] == '1');
+
+    if (namelen == strlen("ctrl_digit_switch") &&
+        !memcmp(line, "ctrl_digit_switch", namelen))
+        prefs->ctrl_digit_switch = value;
+    else if (namelen == strlen("ctrl_shift_w_close") &&
+             !memcmp(line, "ctrl_shift_w_close", namelen))
+        prefs->ctrl_shift_w_close = value;
+}
+
+void gui_prefs_load(struct gui_prefs *prefs)
+{
+    strbuf *sb;
+    const char *p, *end;
+
+    /* Everything is on unless the file says otherwise. */
+    prefs->ctrl_digit_switch = true;
+    prefs->ctrl_shift_w_close = true;
+
+    sb = read_arrangement_file(GUI_PREFS_FILE);
+    if (!sb) {
+        gui_prefs_stamp_valid = false;
+        return;
+    }
+
+    p = sb->s;
+    end = sb->s + sb->len;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        const char *linestart = p;
+        size_t len;
+
+        if (nl) {
+            len = (size_t)(nl - linestart);
+            p = nl + 1;
+        } else {
+            len = (size_t)(end - linestart);
+            p = end;
+        }
+
+        /* Tolerate CRLF line endings. */
+        if (len > 0 && linestart[len - 1] == '\r')
+            len--;
+        if (len > 0)
+            gui_prefs_set_line(prefs, linestart, len);
+    }
+
+    strbuf_free(sb);
+
+    gui_prefs_stamp_valid = gui_prefs_file_stamp(&gui_prefs_stamp);
+}
+
+/*
+ * Re-read the preferences if the file has been changed since it was
+ * last read or written, and report whether anything was reloaded.
+ * This is what makes a change made in one window (or one copy of the
+ * program) take effect in the others without waiting for a restart.
+ */
+bool gui_prefs_reload_if_changed(struct gui_prefs *prefs)
+{
+    FILETIME stamp;
+
+    if (!gui_prefs_file_stamp(&stamp))
+        return false;
+    if (gui_prefs_stamp_valid &&
+        stamp.dwLowDateTime == gui_prefs_stamp.dwLowDateTime &&
+        stamp.dwHighDateTime == gui_prefs_stamp.dwHighDateTime)
+        return false;
+
+    gui_prefs_load(prefs);
+    return true;
+}
+
+void gui_prefs_save(const struct gui_prefs *prefs)
+{
+    strbuf *sb;
+    char *dir = appdata_subpath("PuTTY");
+
+    /*
+     * The file lives in the same directory as the saved sessions, which
+     * may not exist yet if the user has never saved one.
+     */
+    if (dir) {
+        create_dir_tree(dir);
+        sfree(dir);
+    }
+
+    sb = strbuf_new();
+    put_fmt(sb, "ctrl_digit_switch=%d\r\n", prefs->ctrl_digit_switch ? 1 : 0);
+    put_fmt(sb, "ctrl_shift_w_close=%d\r\n", prefs->ctrl_shift_w_close ? 1 : 0);
+    write_arrangement_file(GUI_PREFS_FILE, sb);
+    strbuf_free(sb);
+
+    gui_prefs_stamp_valid = gui_prefs_file_stamp(&gui_prefs_stamp);
+}
+
+/* ======================================================================
  * Path bookmarks for the file-transfer window.
  *
  * The bookmarks belong to a saved session - each one has its own list

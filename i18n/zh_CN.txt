@@ -27,6 +27,7 @@ Chan&ge Settings...=修改设置(&G)...
 C&lear Scrollback=清除回滚缓冲区(&L)
 Rese&t Terminal=重置终端(&T)
 &Full Screen=全屏(&F)
+&Preferences...=首选项(&P)...
 &Help=帮助(&H)
 &About PuTTY=关于 PuTTY(&A)
 &About PuTTYtel=关于 PuTTYtel(&A)
@@ -35,6 +36,12 @@ Select All Text=选择全部文本
 &Restart Session=重新启动会话(&R)
 SFTP Transfer...=SFTP 传输...
 SCP Transfer...=SCP 传输...
+
+# ===== 首选项窗口 =====
+Preferences=首选项
+PuTTY Preferences=PuTTY 首选项
+Ctrl+1 .. Ctrl+9 switch to the tab with that number=Ctrl+1 .. Ctrl+9 切换到对应编号的标签页
+Ctrl+Shift+W closes the active tab=Ctrl+Shift+W 关闭当前标签页
 
 # ===== 文件传输窗口 =====
 SFTP File Transfer=SFTP 文件传输

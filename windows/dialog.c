@@ -986,6 +986,134 @@ void showabout(HWND hwnd)
     DialogBox(hinst, MAKEINTRESOURCE(IDD_ABOUTBOX), hwnd, AboutProc);
 }
 
+/* ======================================================================
+ * The Preferences dialogue.
+ *
+ * Application-wide settings, as opposed to the per-session
+ * configuration behind "Change Settings...". It is reachable both from
+ * the title bar's menu and from the configuration box, the latter
+ * being the only way in when no session window is open yet.
+ *
+ * The live values are kept here, loaded once at startup, and only OK
+ * writes anything back; cancelling (or closing the dialogue) leaves
+ * the stored settings alone.
+ * ====================================================================== */
+
+static struct gui_prefs prefs;
+static bool prefs_loaded = false;
+
+void gui_prefs_init(void)
+{
+    if (!prefs_loaded) {
+        gui_prefs_load(&prefs);
+        prefs_loaded = true;
+    }
+}
+
+const struct gui_prefs *gui_prefs_get(void)
+{
+    static DWORD last_check = 0;
+    DWORD now;
+
+    if (!prefs_loaded) {
+        /* Be robust against a caller arriving before gui_prefs_init. */
+        gui_prefs_init();
+        return &prefs;
+    }
+
+    /*
+     * The file may have been changed behind our back - by the
+     * Preferences dialogue of another window, or by another copy of
+     * the program - so look for that here, which is what the keyboard
+     * shortcuts use. Checking the file's timestamp on every single
+     * keystroke would be wasteful, so do it at most a few times a
+     * second; a change still takes effect within a quarter second.
+     */
+    now = GetTickCount();
+    if (now - last_check >= 250) {
+        last_check = now;
+        gui_prefs_reload_if_changed(&prefs);
+    }
+
+    return &prefs;
+}
+
+/*
+ * Set a dialogue item's text, or a window's title, from one of our
+ * strings: the translation if there is one, else the English original.
+ * The table is UTF-8, so a translated string has to go through the
+ * wide-character API to be displayed.
+ */
+static void dlg_set_text_i18n(HWND hwnd, int id, const char *text)
+{
+    wchar_t *wtext = i18n_lookup_w(text);
+    if (wtext) {
+        SetDlgItemTextW(hwnd, id, wtext);
+        sfree(wtext);
+    } else {
+        SetDlgItemText(hwnd, id, text);
+    }
+}
+
+static void dlg_set_title_i18n(HWND hwnd, const char *text)
+{
+    wchar_t *wtext = i18n_lookup_w(text);
+    if (wtext) {
+        SetWindowTextW(hwnd, wtext);
+        sfree(wtext);
+    } else {
+        SetWindowText(hwnd, text);
+    }
+}
+
+static INT_PTR CALLBACK PrefsProc(HWND hwnd, UINT msg,
+                                  WPARAM wParam, LPARAM lParam)
+{
+    switch (msg) {
+      case WM_INITDIALOG:
+        dlg_set_title_i18n(hwnd, "PuTTY Preferences");
+        dlg_set_text_i18n(hwnd, IDC_PREF_CTRLDIGIT,
+                          "Ctrl+1 .. Ctrl+9 switch to the tab with that number");
+        dlg_set_text_i18n(hwnd, IDC_PREF_CTRLSHIFTW,
+                          "Ctrl+Shift+W closes the active tab");
+        CheckDlgButton(hwnd, IDC_PREF_CTRLDIGIT,
+                       prefs.ctrl_digit_switch ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(hwnd, IDC_PREF_CTRLSHIFTW,
+                       prefs.ctrl_shift_w_close ? BST_CHECKED : BST_UNCHECKED);
+        return 1;
+
+      case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+          case IDOK:
+            prefs.ctrl_digit_switch =
+                (IsDlgButtonChecked(hwnd, IDC_PREF_CTRLDIGIT) == BST_CHECKED);
+            prefs.ctrl_shift_w_close =
+                (IsDlgButtonChecked(hwnd, IDC_PREF_CTRLSHIFTW) == BST_CHECKED);
+            gui_prefs_save(&prefs);
+            EndDialog(hwnd, 1);
+            return 0;
+          case IDCANCEL:
+            EndDialog(hwnd, 0);
+            return 0;
+        }
+        return 0;
+
+      case WM_CLOSE:
+        EndDialog(hwnd, 0);
+        return 0;
+    }
+    return 0;
+}
+
+void modal_preferences_box(HWND hwnd)
+{
+    gui_prefs_init();
+    EnableWindow(hwnd, 0);
+    DialogBox(hinst, MAKEINTRESOURCE(IDD_PREFS), hwnd, PrefsProc);
+    EnableWindow(hwnd, 1);
+    SetActiveWindow(hwnd);
+}
+
 struct hostkey_dialog_ctx {
     SeatDialogText *text;
     bool has_title;

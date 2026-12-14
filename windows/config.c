@@ -21,6 +21,16 @@ static void about_handler(dlgcontrol *ctrl, dlgparam *dlg,
     }
 }
 
+static void preferences_handler(dlgcontrol *ctrl, dlgparam *dlg,
+                                void *data, int event)
+{
+    HWND *hwndp = (HWND *)ctrl->context.p;
+
+    if (event == EVENT_ACTION) {
+        modal_preferences_box(*hwndp);
+    }
+}
+
 static void help_handler(dlgcontrol *ctrl, dlgparam *dlg,
                          void *data, int event)
 {
@@ -52,7 +62,10 @@ void win_setup_config_box(struct controlbox *b, HWND *hwndp, bool has_help,
 
     if (!midsession) {
         /*
-         * Add the About and Help buttons to the standard panel.
+         * Add the About, Preferences and Help buttons to the standard
+         * panel. Preferences belongs here as well as on the title bar's
+         * menu, because that menu only exists once a session window is
+         * open - which is exactly the case this box is used in.
          */
         s = ctrl_getset(b, "", "", "");
         c = ctrl_pushbutton(s, "About", 'a', HELPCTX(no_help),
@@ -63,6 +76,14 @@ void win_setup_config_box(struct controlbox *b, HWND *hwndp, bool has_help,
                                 help_handler, P(hwndp));
             c->column = 1;
         }
+        /*
+         * No accelerator: every letter the standard panel could use is
+         * already a mnemonic in one of the panels shown beside it.
+         */
+        c = ctrl_pushbutton(s, "Preferences", NO_SHORTCUT, HELPCTX(no_help),
+                            preferences_handler, P(hwndp));
+        /* Immediately after About, or after Help if that is shown too. */
+        c->column = has_help ? 2 : 1;
     }
 
     /*

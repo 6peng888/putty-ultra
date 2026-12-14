@@ -659,6 +659,42 @@ void show_help(HWND hwnd);
 HWND event_log_window(void);
 
 /*
+ * Application-wide preferences: settings that belong to PuTTY as a
+ * whole rather than to any one saved session. They live in a file of
+ * their own in %APPDATA%\PuTTY, alongside the session files, and are
+ * loaded once at startup and written back whenever the Preferences
+ * dialogue is accepted.
+ *
+ * The dialogue can be reached from the title bar's menu, and also from
+ * the configuration box, which is the only way in when no session
+ * window (and hence no title bar) is open yet.
+ */
+struct gui_prefs {
+    bool ctrl_digit_switch;   /* Ctrl+1..Ctrl+9 select the tab with that number */
+    bool ctrl_shift_w_close;  /* Ctrl+Shift+W closes the active tab */
+};
+
+/* Read the stored preferences; called once, before the first menu. */
+void gui_prefs_init(void);
+
+/* The live preferences. Never NULL; a change takes effect at once. */
+const struct gui_prefs *gui_prefs_get(void);
+
+/* Show the Preferences dialogue, modal to `hwnd'. */
+void modal_preferences_box(HWND hwnd);
+
+void gui_prefs_load(struct gui_prefs *prefs);   /* missing file => defaults */
+void gui_prefs_save(const struct gui_prefs *prefs);
+
+/*
+ * Re-read the stored preferences if the file has changed since it was
+ * last read or written, so that a change made in another window or by
+ * another copy of the program is picked up. Returns true if the values
+ * in `prefs' were replaced.
+ */
+bool gui_prefs_reload_if_changed(struct gui_prefs *prefs);
+
+/*
  * Exports from utils.
  */
 extern DWORD osMajorVersion, osMinorVersion, osPlatformId;
