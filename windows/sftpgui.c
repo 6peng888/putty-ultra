@@ -497,6 +497,7 @@ static void sg_do_download(SftpGui *g);
 static void sg_do_cancel(SftpGui *g);
 static SftpGui *sg_active_page(void);
 static void sg_lv_fill(struct SgPane *p, struct SgEntry *ents, int n);
+static void sg_lv_fit_columns(HWND lv);
 static void sg_entries_free(struct SgEntry *ents, int n);
 static void sg_remote_fill(SftpGui *g);
 static void sg_scp_ul_begin(SftpGui *g);
@@ -1797,6 +1798,7 @@ static void sg_lv_fill(struct SgPane *p, struct SgEntry *ents, int n)
 
     SendMessageW(lv, WM_SETREDRAW, TRUE, 0);
     sg_lv_restore_top(lv, top);
+    sg_lv_fit_columns(lv);
     InvalidateRect(lv, NULL, TRUE);
     sg_sort_arrows(p);
 }
@@ -5112,6 +5114,35 @@ static void sg_lv_columns(HWND lv)
 }
 
 /*
+ * Keep only Name and Size visible by default: Size is sized to fit its
+ * header and the longest value it currently holds, and Name takes the
+ * rest of the list's width. Type and Modified stay off to the right,
+ * reached by scrolling sideways.
+ */
+static void sg_lv_fit_columns(HWND lv)
+{
+    RECT rc;
+    int client_w, sizew, hdrw, namew;
+
+    SendMessageW(lv, LVM_SETCOLUMNWIDTH, 1, LVSCW_AUTOSIZE);
+    sizew = (int)SendMessageW(lv, LVM_GETCOLUMNWIDTH, 1, 0);
+    SendMessageW(lv, LVM_SETCOLUMNWIDTH, 1, LVSCW_AUTOSIZE_USEHEADER);
+    hdrw = (int)SendMessageW(lv, LVM_GETCOLUMNWIDTH, 1, 0);
+    if (hdrw > sizew)
+        sizew = hdrw;
+    if (sizew <= 0)
+        sizew = 84;
+    SendMessageW(lv, LVM_SETCOLUMNWIDTH, 1, MAKELPARAM(sizew, 0));
+
+    GetClientRect(lv, &rc);
+    client_w = rc.right - rc.left;
+    namew = client_w - sizew;
+    if (namew < 60)
+        namew = 60;
+    SendMessageW(lv, LVM_SETCOLUMNWIDTH, 0, MAKELPARAM(namew, 0));
+}
+
+/*
  * The drop-down list of a path box: right-clicking one of the saved
  * bookmarks at the head of it offers to unsave that path. The list box
  * is a child of the combo, and its mouse messages never reach the page
@@ -5438,7 +5469,6 @@ static void sg_layout(SftpGui *g)
     int inner_x, inner_w;
     int header_y, filter_y, list_y, list_h, pathw;
     int ctrl_h;
-    int namew;
     int line_h, single_h, sgap;
     int i;
 
@@ -5563,22 +5593,14 @@ static void sg_layout(SftpGui *g)
     }
 
     /*
-     * Size, Type and Modified are fixed; Name takes whatever is left.
-     * Size the name column from the list view's real width minus room
-     * for the vertical scrollbar, so a horizontal scrollbar does not
-     * appear the moment the list is long enough to scroll.
+     * Name fills the width left over after Size, which fits its current
+     * contents. Type and Modified are wider than the remaining width,
+     * so they are reached with the horizontal scroll bar.
      */
     for (i = 0; i < 2; i++) {
         HWND lv = i ? g->rmt.list : g->lcl.list;
 
-        GetClientRect(lv, &rc);
-        namew = (rc.right - rc.left) - 22 - 84 - 88 - 112;
-        if (namew < 90)
-            namew = 90;
-        SendMessageW(lv, LVM_SETCOLUMNWIDTH, 0, MAKELPARAM(namew, 0));
-        SendMessageW(lv, LVM_SETCOLUMNWIDTH, 1, MAKELPARAM(84, 0));
-        SendMessageW(lv, LVM_SETCOLUMNWIDTH, 2, MAKELPARAM(88, 0));
-        SendMessageW(lv, LVM_SETCOLUMNWIDTH, 3, MAKELPARAM(112, 0));
+        sg_lv_fit_columns(lv);
     }
     InvalidateRect(g->hwnd, NULL, TRUE);
 }
