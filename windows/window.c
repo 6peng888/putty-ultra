@@ -2128,7 +2128,7 @@ static int quick_place_buttons(HDC hdc, int x0, int limit,
         if (!wname)
             break;
         GetTextExtentPoint32W(hdc, wname, (int)wcslen(wname), &sz);
-        w = sz.cx + tab_scale(18);
+        w = sz.cx + tab_scale(22);
         if (w < tab_scale(36))
             w = tab_scale(36);
         if (x + w > limit) {
@@ -2203,9 +2203,22 @@ static void quick_panel_layout(int cw, int ch)
     g_quick_label_rect.top = y;
     g_quick_label_rect.bottom = y + btn_h;
 
-    /* Rightmost: the button that opens the item editor. */
+    /*
+     * Rightmost: the button that opens the item editor. Its width is
+     * whatever its own label needs - "Edit..." is not the same length in
+     * every language, and the label is drawn in the tab font - plus room
+     * for the button's frame.
+     */
     edit_w = tab_scale(52);
     if (g_quick_edit_btn) {
+        wchar_t label[128];
+
+        GetWindowTextW(g_quick_edit_btn, label, lenof(label));
+        label[lenof(label) - 1] = L'\0';
+        GetTextExtentPoint32W(hdc, label, (int)wcslen(label), &sz);
+        if (sz.cx + tab_scale(22) > edit_w)
+            edit_w = sz.cx + tab_scale(22);
+
         SetWindowPos(g_quick_edit_btn, NULL, cw - pad - edit_w, y,
                      edit_w, btn_h, SWP_NOZORDER | SWP_NOACTIVATE);
         ShowWindow(g_quick_edit_btn, SW_SHOW);
@@ -4437,17 +4450,33 @@ static void frame_build_saved_menu(void)
 {
     if (!frame_savedsess_menu)
         return;
+
     get_sesslist(&sesslist, false);
     get_sesslist(&sesslist, true);
+
+    /*
+     * build_savedsess_menu() empties the menu and puts the saved sessions
+     * in, so the entries added here go in afterwards, in front of them.
+     */
     build_savedsess_menu(frame_savedsess_menu);
+
+    /*
+     * Opening a brand new session heads the list, set off by a line from
+     * the sessions that already exist (no line when there are none to
+     * set it off from).
+     */
+    menu_insert(frame_savedsess_menu, 0, MF_BYPOSITION | MF_ENABLED,
+                IDM_NEWSESS, "Ne&w Session...");
+    if (sesslist.nsessions > 1)
+        InsertMenuW(frame_savedsess_menu, 1, MF_BYPOSITION | MF_SEPARATOR,
+                    0, NULL);
 }
 
 /*
- * Pop up the saved-session menu, hanging from the bottom left corner of
- * the "+" on the tab strip, the same menu the title bar's "Saved
- * Sessions" item offers. The "+" uses this on a left click, as a quick
- * way to open another session without going through the configuration
- * box.
+ * Pop up the menu hanging from the bottom left corner of the "+" on the
+ * tab strip: "New Session..." at the top, then the saved-session list,
+ * as a quick way to open another session without going through the
+ * configuration box.
  */
 static void frame_popup_saved_menu(HWND owner)
 {
@@ -5391,9 +5420,16 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         break;
 
       case WM_INITMENUPOPUP:
-        if ((HMENU)wParam == frame_savedsess_menu)
-            frame_build_saved_menu();
-        else if ((HMENU)wParam == GetSystemMenu(hwnd, false)) {
+        /*
+         * The "+" button's menu is not rebuilt here: frame_popup_saved_menu
+         * fills it just before it is shown, and emptying and refilling a
+         * popup from inside this notification would come too late - the
+         * menu window has already been sized, so the items added now would
+         * not fit and the menu would arrive as a sliver with scroll arrows.
+         * The branches below only change the state of items that are
+         * already there, which does not resize the menu.
+         */
+        if ((HMENU)wParam == GetSystemMenu(hwnd, false)) {
             /*
              * Windows' own items in this menu (Restore, Move, Size,
              * Close, ...) are localized and carry a mnemonic of their
@@ -5989,18 +6025,21 @@ static void frame_build_menu(void)
 
     /*
      * The title bar's system menu keeps only the commands that do not
-     * act on one particular session: opening or picking sessions, the
-     * event log (which covers every session), full screen, the
-     * application-wide preferences, help and About. Everything
-     * session-specific lives on the tab strip's context menu below,
-     * because it is the tab that identifies the session those commands
-     * apply to.
+     * act on one particular session: the event log (which covers every
+     * session), full screen, the application-wide preferences, the two
+     * input panels, help and About. Opening a session - a new one or a
+     * saved one - is done from the "+" button's menu on the tab strip,
+     * where the sessions themselves are; the session-specific commands
+     * live on the tab strip's context menu, because it is the tab that
+     * identifies the session those commands apply to.
+     *
+     * The saved-session menu is still made here, once, but it belongs to
+     * the "+" button's left-click popup (see frame_popup_saved_menu)
+     * rather than to this menu. It is a popup menu, not a menu-bar menu:
+     * TrackPopupMenu needs CreatePopupMenu, and a CreateMenu handle comes
+     * up as an empty sliver.
      */
-    frame_savedsess_menu = CreateMenu();
-    AppendMenu(sm, MF_SEPARATOR, 0, 0);
-    menu_add(sm, MF_ENABLED, IDM_NEWSESS, "Ne&w Session...");
-    menu_add(sm, MF_POPUP | MF_ENABLED, (UINT_PTR)frame_savedsess_menu,
-             "Sa&ved Sessions");
+    frame_savedsess_menu = CreatePopupMenu();
     AppendMenu(sm, MF_SEPARATOR, 0, 0);
     menu_add(sm, MF_ENABLED, IDM_SHOWLOG, "&Event Log");
     AppendMenu(sm, MF_SEPARATOR, 0, 0);
