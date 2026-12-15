@@ -67,9 +67,11 @@
 #define SG_ID_R_FILTER   1115
 #define SG_ID_R_BMARK    1116
 #define SG_ID_R_BOX      1117
-#define SG_ID_STATUS     1131
-#define SG_ID_STATS      1132
+#define SG_ID_STATUS     1131   /* activity message, wrapped to 3 lines */
+#define SG_ID_AMOUNT     1132   /* transferred data amount */
 #define SG_ID_STATUS_BOX 1134
+#define SG_ID_CONN       1135   /* SFTP/SCP connection state */
+#define SG_ID_RATE       1136   /* transfer speed and elapsed time */
 
 /* Controls of the shared function bar in the root panel. */
 #define SG_ID_ROOT_MSG        1200
@@ -93,6 +95,9 @@
 
 /* Timer that keeps the transfer readout ticking while a batch runs. */
 #define SG_TIMER_PROGRESS 1
+
+/* How many lines the activity message in the status bar may use. */
+#define SG_STATUS_LINES 3
 
 /*
  * Messages the channel implementation posts to the window. The
@@ -350,8 +355,11 @@ struct SftpGui {
 
     struct SgPane lcl, rmt;     /* local and remote panes */
     RECT rmt_box_rect, lcl_box_rect;
-    HWND status;                /* what the transfer is doing, on the left */
-    HWND stats;                 /* counts, rate and time, on the right */
+    HWND conn;                  /* connection state (SFTP/SCP connected) */
+    HWND status;                /* activity, up to SG_STATUS_LINES lines */
+    HWND amount;                /* transferred data amount */
+    HWND rate;                  /* speed and elapsed time */
+    HWND tip;                   /* full text of each part on hover */
 
     /* The saved session this page belongs to, or NULL if it wasn't
      * started from one; path bookmarks are kept per saved session. */
@@ -594,9 +602,203 @@ static void sg_msgbox(HWND hwnd, const char *english, UINT type)
     sfree(cap);
 }
 
+/* Line height of the default GUI font used by the status bar. */
+static int sg_gui_line_height(HDC hdc)
+{
+    TEXTMETRICW tm;
+
+    if (GetTextMetricsW(hdc, &tm))
+        return tm.tmHeight + 2;
+    return 16;
+}
+
+static int sg_status_line_height(HWND hwnd)
+{
+    HDC hdc = GetDC(hwnd);
+    HGDIOBJ old;
+    int ret = 16;
+
+    if (!hdc)
+        return ret;
+    old = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
+    ret = sg_gui_line_height(hdc);
+    SelectObject(hdc, old);
+    ReleaseDC(hwnd, hdc);
+    return ret;
+}
+
+/*
+ * Set one part of the bottom status bar, and keep its tooltip equal to
+ * the full text so a part that has been ellipsised can still be read
+ * by hovering over it.
+ */
+static void sg_part_set(SftpGui *g, HWND ctl, const char *utf8)
+{
+    wchar_t *w = sg_w(utf8 ? utf8 : "");
+
+    SetWindowTextW(ctl, w);
+    InvalidateRect(ctl, NULL, FALSE);
+    if (g->tip) {
+        TOOLINFOW ti;
+
+        memset(&ti, 0, sizeof(ti));
+        ti.cbSize = sizeof(ti);
+        ti.uFlags = TTF_IDISHWND;
+        ti.hwnd = g->hwnd;
+        ti.uId = (UINT_PTR)ctl;
+        ti.lpszText = w;
+        SendMessageW(g->tip, TTM_UPDATETIPTEXTW, 0, (LPARAM)&ti);
+    }
+    sfree(w);
+}
+
+static HWND sg_tip_create(SftpGui *g)
+{
+    HWND tip = CreateWindowExW(
+        WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL,
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+        g->hwnd, NULL, GetModuleHandleW(NULL), NULL);
+
+    if (tip)
+        SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, 520);
+    return tip;
+}
+
+static void sg_tip_add(SftpGui *g, HWND ctl)
+{
+    TOOLINFOW ti;
+
+    if (!g->tip)
+        return;
+    memset(&ti, 0, sizeof(ti));
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
+    ti.hwnd = g->hwnd;
+    ti.uId = (UINT_PTR)ctl;
+    ti.lpszText = L"";
+    SendMessageW(g->tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+}
+
+/*
+ * Draw a wrapped status message: break long paths character by
+ * character, use at most SG_STATUS_LINES lines, and put an ellipsis at
+ * the end of the last one if there is more text left over.
+ */
+static void sg_draw_wrapped(HDC hdc, const wchar_t *text, int len,
+                            const RECT *rc, int line_h)
+{
+    int avail = rc->right - rc->left;
+    int pos = 0, line = 0;
+
+    if (avail <= 0)
+        return;
+    while (pos < len && line < SG_STATUS_LINES) {
+        RECT lr = *rc;
+        int nl = -1, seglen, fit = 0, take;
+
+        lr.top += line * line_h;
+        lr.bottom = lr.top + line_h;
+
+        if (line == SG_STATUS_LINES - 1) {
+            DrawTextW(hdc, text + pos, len - pos, &lr,
+                      DT_LEFT | DT_SINGLELINE | DT_NOPREFIX |
+                      DT_END_ELLIPSIS);
+            return;
+        }
+
+        for (int i = pos; i < len; i++) {
+            if (text[i] == L'\r' || text[i] == L'\n') {
+                nl = i;
+                break;
+            }
+        }
+        seglen = (nl >= 0 ? nl : len) - pos;
+        if (seglen > 0) {
+            SIZE sz;
+
+            GetTextExtentExPointW(hdc, text + pos, seglen, avail,
+                                  &fit, NULL, &sz);
+            if (fit < 0)
+                fit = 0;
+            if (fit > seglen)
+                fit = seglen;
+        }
+        if (fit >= seglen) {
+            if (seglen > 0)
+                DrawTextW(hdc, text + pos, seglen, &lr,
+                          DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+            pos += seglen;
+            if (pos < len && (text[pos] == L'\r' || text[pos] == L'\n')) {
+                if (text[pos] == L'\r' && pos + 1 < len &&
+                    text[pos + 1] == L'\n')
+                    pos += 2;
+                else
+                    pos++;
+            }
+            line++;
+            continue;
+        }
+
+        /* A single long word (a path, say): break it mid-string. */
+        take = fit > 0 ? fit : 1;
+        if (take < seglen && text[pos + take - 1] >= 0xD800 &&
+            text[pos + take - 1] <= 0xDBFF)
+            take--;
+        if (take < 1)
+            take = 1;
+        DrawTextW(hdc, text + pos, take, &lr,
+                  DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+        pos += take;
+        line++;
+        while (pos < len && (text[pos] == L' ' || text[pos] == L'\t'))
+            pos++;
+    }
+}
+
+static void sg_status_draw(const DRAWITEMSTRUCT *dis)
+{
+    HDC hdc = dis->hDC;
+    RECT rc = dis->rcItem;
+    HGDIOBJ old;
+    wchar_t *w;
+    int len;
+
+    FillRect(hdc, &rc, GetSysColorBrush(COLOR_BTNFACE));
+    len = GetWindowTextLengthW(dis->hwndItem);
+    if (len <= 0)
+        return;
+
+    w = snewn(len + 1, wchar_t);
+    GetWindowTextW(dis->hwndItem, w, len + 1);
+    len = (int)wcslen(w);
+
+    old = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, GetSysColor(COLOR_BTNTEXT));
+
+    if (dis->CtlID == SG_ID_STATUS) {
+        sg_draw_wrapped(hdc, w, len, &rc, sg_gui_line_height(hdc));
+    } else {
+        UINT fmt = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS |
+                   DT_NOPREFIX;
+
+        fmt |= (dis->CtlID == SG_ID_CONN) ? DT_LEFT : DT_RIGHT;
+        DrawTextW(hdc, w, len, &rc, fmt);
+    }
+
+    SelectObject(hdc, old);
+    sfree(w);
+}
+
 static void sg_status(SftpGui *g, const char *msg)
 {
-    sg_set_text(g->status, msg);
+    sg_part_set(g, g->status, msg);
+}
+
+static void sg_set_conn(SftpGui *g, const char *msg)
+{
+    sg_part_set(g, g->conn, msg);
 }
 
 static void sg_statusf(SftpGui *g, const char *fmt, ...)
@@ -607,7 +809,7 @@ static void sg_statusf(SftpGui *g, const char *fmt, ...)
     va_start(ap, fmt);
     msg = dupvprintf(fmt, ap);
     va_end(ap);
-    sg_set_text(g->status, msg);
+    sg_part_set(g, g->status, msg);
     sfree(msg);
 }
 
@@ -2574,18 +2776,16 @@ static void sg_set_busy(SftpGui *g, bool busy)
  */
 static void sg_show_stats(SftpGui *g, uint64_t elapsed)
 {
-    char done[32], total[32], spd[32], tm[32], text[192];
+    char done[32], total[32], spd[32], tm[32], amount[96], rate[128];
 
     sg_fmt_size(done, sizeof(done), g->done_bytes);
     sg_fmt_size(total, sizeof(total), g->total_bytes);
     sg_fmt_size(spd, sizeof(spd), (uint64_t)g->speed);
     sg_fmt_elapsed(tm, sizeof(tm), elapsed);
-    snprintf(text, sizeof(text),
-             "文件 %llu/%llu   %s / %s   %s/s   用时 %s",
-             (unsigned long long)g->done_files,
-             (unsigned long long)g->total_files,
-             done, total, spd, tm);
-    sg_set_text(g->stats, text);
+    snprintf(amount, sizeof(amount), "%s / %s", done, total);
+    snprintf(rate, sizeof(rate), "%s/s   用时 %s", spd, tm);
+    sg_part_set(g, g->amount, amount);
+    sg_part_set(g, g->rate, rate);
 }
 
 static void sg_progress_refresh(SftpGui *g)
@@ -3617,7 +3817,7 @@ static void sg_exec_done(SftpGui *g)
             sg_remote_fill(g);
             if (!g->connected_announced) {
                 g->connected_announced = true;
-                sg_status(g, g->scp ? "SCP 已连接" : "SFTP 已连接");
+                sg_set_conn(g, g->scp ? "SCP 已连接" : "SFTP 已连接");
             }
         }
     }
@@ -3652,7 +3852,7 @@ static void sg_got_version(SftpGui *g, struct sftp_packet *pktin)
         sg_status(g, "服务器不支持所需的 SFTP 协议版本");
         return;
     }
-    sg_status(g, g->scp ? "SCP 已连接" : "SFTP 已连接");
+    sg_set_conn(g, g->scp ? "SCP 已连接" : "SFTP 已连接");
     g->connected_announced = true;
     g->pend = SG_P_NONE;
     g->subsys_ok = true;
@@ -5128,11 +5328,25 @@ static void sg_create_controls(SftpGui *g)
     sg_lv_columns(g->lcl.list);
     sg_lv_columns(g->rmt.list);
 
-    g->stats = sg_child(g, L"STATIC", "", SS_RIGHT | SS_CENTERIMAGE, 0,
-                        SG_ID_STATS);
+    /*
+     * The bottom status bar is split into parts, each an owner-drawn
+     * static: connection state, activity message, data amount, and
+     * speed/elapsed time. Every part has a tooltip with its full text.
+     */
+    g->tip = sg_tip_create(g);
 
-    g->status = sg_child(g, L"STATIC", "", SS_LEFT | SS_CENTERIMAGE |
-                         SS_ENDELLIPSIS, 0, SG_ID_STATUS);
+    g->conn = sg_child(g, L"STATIC", "", SS_OWNERDRAW | SS_NOTIFY, 0,
+                       SG_ID_CONN);
+    g->status = sg_child(g, L"STATIC", "", SS_OWNERDRAW | SS_NOTIFY, 0,
+                         SG_ID_STATUS);
+    g->amount = sg_child(g, L"STATIC", "", SS_OWNERDRAW | SS_NOTIFY, 0,
+                         SG_ID_AMOUNT);
+    g->rate = sg_child(g, L"STATIC", "", SS_OWNERDRAW | SS_NOTIFY, 0,
+                       SG_ID_RATE);
+    sg_tip_add(g, g->conn);
+    sg_tip_add(g, g->status);
+    sg_tip_add(g, g->amount);
+    sg_tip_add(g, g->rate);
 }
 
 /*
@@ -5223,9 +5437,9 @@ static void sg_layout(SftpGui *g)
     int remote_y, local_y, top_h, bot_h, avail_h;
     int inner_x, inner_w;
     int header_y, filter_y, list_y, list_h, pathw;
-    int stats_y, status_y;
     int ctrl_h;
     int namew;
+    int line_h, single_h, sgap;
     int i;
 
     GetClientRect(g->hwnd, &rc);
@@ -5266,8 +5480,13 @@ static void sg_layout(SftpGui *g)
         pane_w = 120;
     x = m - g->scroll_x;
 
-    /* Bottom status area. */
-    status_box_h = 2 * row + 2 + 2 * box_pad;
+    /* Bottom status area: part rows above and below a three-line
+     * activity message. */
+    line_h = sg_status_line_height(g->status);
+    single_h = line_h + 2;
+    sgap = 2;
+    status_box_h = 2 * box_pad + single_h + sgap +
+        SG_STATUS_LINES * line_h + sgap + 2 * (single_h + sgap);
     status_box_y = H - m - status_box_h;
 
     /* Remote box on top and local box below, sharing the space left. */
@@ -5327,13 +5546,21 @@ static void sg_layout(SftpGui *g)
              inner_w - lblw - 2, ctrl_h);
     sg_place(g->lcl.list, inner_x, list_y, inner_w, list_h);
 
-    /* Status and statistics in the bottom area. */
+    /* Status bar parts in the bottom area. */
     inner_x = x + box_pad;
     inner_w = pane_w - 2 * box_pad;
-    status_y = status_box_y + box_pad;
-    stats_y = status_y + row + 2;
-    sg_place(g->status, inner_x, status_y, inner_w, row);
-    sg_place(g->stats, inner_x, stats_y, inner_w, row);
+    {
+        int y = status_box_y + box_pad;
+
+        sg_place(g->conn, inner_x, y, inner_w, single_h);
+        y += single_h + sgap;
+        sg_place(g->status, inner_x, y, inner_w,
+                 SG_STATUS_LINES * line_h);
+        y += SG_STATUS_LINES * line_h + sgap;
+        sg_place(g->amount, inner_x, y, inner_w, single_h);
+        y += single_h + sgap;
+        sg_place(g->rate, inner_x, y, inner_w, single_h);
+    }
 
     /*
      * Size, Type and Modified are fixed; Name takes whatever is left.
@@ -5499,7 +5726,8 @@ static SftpGui *sg_create(HWND hwnd, Backend *be, bool scp,
         *tail = g;
     }
     sg_layout(g);
-    sg_status(g, i18n_or("Connecting..."));
+    sg_set_conn(g, i18n_or("Connecting..."));
+    sg_show_stats(g, 0);
     return g;
 }
 
@@ -5815,6 +6043,12 @@ static LRESULT CALLBACK SgWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         if (dis->CtlType == ODT_COMBOBOX &&
             (dis->CtlID == SG_ID_L_PATH || dis->CtlID == SG_ID_R_PATH)) {
             sg_combo_draw(dis);
+            return TRUE;
+        }
+        if (dis->CtlType == ODT_STATIC &&
+            (dis->CtlID == SG_ID_CONN || dis->CtlID == SG_ID_STATUS ||
+             dis->CtlID == SG_ID_AMOUNT || dis->CtlID == SG_ID_RATE)) {
+            sg_status_draw(dis);
             return TRUE;
         }
         break;
