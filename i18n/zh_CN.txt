@@ -48,6 +48,11 @@ Ctrl+Shift+W closes the active tab=Ctrl+Shift+W 关闭当前标签页
 Show &Batch Input Panel=显示批量输入面板
 Show &Quick Input Panel=显示快捷输入面板
 Show File &Transfer Panel=显示文件传输面板
+Show &Tunnel Management Panel=显示隧道管理面板
+File Transfer Panel=文件传输面板
+Tunnel Management Panel=隧道管理面板
+No SSH tunnels configured for this session.=当前会话未配置 SSH 隧道。
+You need to specify a destination address\nin the form "host.name:port"=需要以 "host.name:port" 的格式指定目标地址
 Send batch input with Ctrl+Enter (otherwise with Enter)=用 Ctrl+Enter 发送批量输入（否则用 Enter 发送）
 Open the main window by default instead of the configuration box=默认打开主窗口（不显示配置窗口）
 

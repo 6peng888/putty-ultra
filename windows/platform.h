@@ -676,6 +676,7 @@ struct gui_prefs {
     bool batch_input_send_ctrl_enter; /* Ctrl+Enter sends batch input, else Enter */
     bool quick_input_show;    /* show the quick input panel below that one */
     bool file_transfer_show;  /* show the left-hand file transfer panel */
+    bool tunnel_show;         /* show the tunnel management panel instead */
     bool open_main_window;    /* show the main window instead of the config box */
 };
 
@@ -705,6 +706,11 @@ void gui_prefs_set_quick_input_show(bool show);
  * Toggle whether the main-window file transfer panel is shown.
  */
 void gui_prefs_set_file_transfer_show(bool show);
+
+/*
+ * Toggle whether the main-window tunnel management panel is shown.
+ */
+void gui_prefs_set_tunnel_show(bool show);
 
 void gui_prefs_load(struct gui_prefs *prefs);   /* missing file => defaults */
 void gui_prefs_save(const struct gui_prefs *prefs);

@@ -63,6 +63,7 @@
 #define IDM_BATCHINPUT 0x0250    /* toggle the batch input panel */
 #define IDM_QUICKINPUT 0x0260    /* toggle the quick input panel */
 #define IDM_XFER_PANEL 0x0270    /* toggle the file transfer panel */
+#define IDM_TUNNEL_PANEL 0x0280  /* toggle the tunnel management panel */
 
 /*
  * Ids for the "+" button's right-click menu, which offers the saved
@@ -2416,6 +2417,520 @@ static void quick_panel_paint(HDC hdc)
     sfree(caption);
 }
 
+/* ===== Tunnel management panel =====
+ *
+ * Shares the left-hand partition of the main window with the file
+ * transfer panel, so the two are mutually exclusive. For an SSH session
+ * it offers the same port-forwarding controls as the configuration
+ * box's Tunnels page, applying changes to the active session; any other
+ * session gets an "unsupported" placeholder.
+ */
+
+#define TUNNEL_PANEL_WIDTH 300
+
+#define TUN_ID_LACCEPT     3201
+#define TUN_ID_RACCEPT     3202
+#define TUN_ID_LBL_PORTS   3203
+#define TUN_ID_REMOVE      3204
+#define TUN_ID_LIST        3205
+#define TUN_ID_LBL_ADD     3206
+#define TUN_ID_LBL_SRC     3207
+#define TUN_ID_SOURCE      3208
+#define TUN_ID_ADD         3209
+#define TUN_ID_LBL_DST     3210
+#define TUN_ID_DEST        3211
+#define TUN_ID_RAD_LOCAL   3212
+#define TUN_ID_RAD_REMOTE  3213
+#define TUN_ID_RAD_DYNAMIC 3214
+#define TUN_ID_RAD_AUTO    3215
+#define TUN_ID_RAD_V4      3216
+#define TUN_ID_RAD_V6      3217
+
+static HWND g_tunnel_hwnd = NULL;
+static bool g_tunnel_visible = false;
+static bool g_tunnel_supported = false;
+static bool g_tunnel_contents_valid = false;
+static WinGuiSeat *g_tunnel_wgs = NULL;
+static HWND g_tun_laccept, g_tun_raccept, g_tun_list, g_tun_remove;
+static HWND g_tun_source, g_tun_dest, g_tun_add;
+static HWND g_tun_rad_local, g_tun_rad_remote, g_tun_rad_dynamic;
+static HWND g_tun_rad_auto, g_tun_rad_v4, g_tun_rad_v6;
+
+static void tunnel_panel_place_controls(void);
+static void tunnel_panel_create_controls(void);
+
+/* Height of the strip at the top of the left-hand partition that says
+ * which panel is currently on show. */
+static int side_panel_header_height(void)
+{
+    return tab_scale(24);
+}
+
+static wchar_t *tunnel_text_w(const char *english)
+{
+    wchar_t *w = i18n_lookup_w(english);
+
+    if (!w)
+        w = dup_mb_to_wc(CP_UTF8, english);
+    return w;
+}
+
+static void tunnel_panel_apply_backend(void)
+{
+    if (g_tunnel_wgs && g_tunnel_wgs->conf && g_tunnel_wgs->backend)
+        backend_reconfig(g_tunnel_wgs->backend, g_tunnel_wgs->conf);
+}
+
+static void tunnel_list_add(const char *key, const char *val)
+{
+    char *line;
+    wchar_t *w;
+
+    if (!strcmp(val, "D")) {
+        char *p;
+
+        line = dupstr(key);
+        p = strchr(line, 'L');
+        if (p)
+            *p = 'D';              /* dynamic forwards display as D... */
+    } else {
+        line = dupprintf("%s  ->  %s", key, val);
+    }
+    w = dup_mb_to_wc(DEFAULT_CODEPAGE, line);
+    if (w) {
+        SendMessageW(g_tun_list, LB_ADDSTRING, 0, (LPARAM)w);
+        sfree(w);
+    }
+    sfree(line);
+}
+
+/* Fill the panel's controls from the active session's configuration,
+ * or hide them and show the "unsupported" placeholder. */
+static void tunnel_panel_refresh_contents(void)
+{
+    static const int ids[] = {
+        TUN_ID_LACCEPT, TUN_ID_RACCEPT, TUN_ID_LBL_PORTS, TUN_ID_REMOVE,
+        TUN_ID_LIST, TUN_ID_LBL_ADD, TUN_ID_LBL_SRC, TUN_ID_SOURCE,
+        TUN_ID_ADD, TUN_ID_LBL_DST, TUN_ID_DEST, TUN_ID_RAD_LOCAL,
+        TUN_ID_RAD_REMOTE, TUN_ID_RAD_DYNAMIC, TUN_ID_RAD_AUTO,
+        TUN_ID_RAD_V4, TUN_ID_RAD_V6,
+    };
+    WinGuiSeat *wgs = g_tunnel_wgs;
+    bool supported = (wgs && wgs->conf &&
+                      conf_get_int(wgs->conf, CONF_protocol) == PROT_SSH);
+    int i;
+
+    g_tunnel_supported = supported;
+    if (!g_tunnel_hwnd || !IsWindow(g_tunnel_hwnd))
+        return;
+
+    for (i = 0; i < (int)lenof(ids); i++) {
+        HWND h = GetDlgItem(g_tunnel_hwnd, ids[i]);
+
+        if (h)
+            ShowWindow(h, supported ? SW_SHOWNA : SW_HIDE);
+    }
+
+    if (supported) {
+        char *key, *val;
+
+        SendMessageW(g_tun_laccept, BM_SETCHECK,
+                     conf_get_bool(wgs->conf, CONF_lport_acceptall) ?
+                     BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(g_tun_raccept, BM_SETCHECK,
+                     conf_get_bool(wgs->conf, CONF_rport_acceptall) ?
+                     BST_CHECKED : BST_UNCHECKED, 0);
+
+        SendMessageW(g_tun_list, LB_RESETCONTENT, 0, 0);
+        for (val = conf_get_str_strs(wgs->conf, CONF_portfwd, NULL, &key);
+             val != NULL;
+             val = conf_get_str_strs(wgs->conf, CONF_portfwd, key, &key))
+            tunnel_list_add(key, val);
+        tunnel_panel_place_controls();
+    }
+
+    InvalidateRect(g_tunnel_hwnd, NULL, TRUE);
+}
+
+static void tunnel_panel_create_controls(void);
+
+static HWND tunnel_make_control(const wchar_t *cls, const char *english_text,
+                                DWORD style, DWORD exstyle, int id)
+{
+    wchar_t *wtext = english_text ? tunnel_text_w(english_text) : NULL;
+    HWND h = CreateWindowExW(exstyle, cls, wtext ? wtext : L"",
+                             WS_CHILD | WS_VISIBLE | style,
+                             0, 0, 10, 10, g_tunnel_hwnd,
+                             (HMENU)(INT_PTR)id, hinst, NULL);
+
+    if (h)
+        SendMessageW(h, WM_SETFONT, (WPARAM)tab_label_font(), FALSE);
+    sfree(wtext);
+    return h;
+}
+
+static void tunnel_place(int id, int x, int y, int w, int h)
+{
+    HWND ctl = GetDlgItem(g_tunnel_hwnd, id);
+
+    if (ctl)
+        SetWindowPos(ctl, NULL, x, y, w, h,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void tunnel_panel_place_controls(void)
+{
+    RECT rc;
+    int W, H, p = 8, gap = 4, row_h = 18, edit_h = 20, btn_w = 54;
+    int lbl_w = 52, cw, y, bottom, list_h, rw;
+
+    if (!g_tunnel_hwnd || !IsWindow(g_tunnel_hwnd))
+        return;
+    GetClientRect(g_tunnel_hwnd, &rc);
+    W = rc.right;
+    H = rc.bottom;
+    if (W < 40 || H < 40)
+        return;
+    cw = W - 2 * p;
+
+    y = p;
+    tunnel_place(TUN_ID_LACCEPT, p, y, cw, row_h);
+    y += row_h + gap;
+    tunnel_place(TUN_ID_RACCEPT, p, y, cw, row_h);
+    y += row_h + gap + 4;
+
+    tunnel_place(TUN_ID_LBL_PORTS, p, y, cw - btn_w - gap, row_h);
+    tunnel_place(TUN_ID_REMOVE, W - p - btn_w, y, btn_w, row_h);
+    y += row_h + gap;
+
+    bottom = row_h + gap + edit_h + gap + edit_h + gap +
+        row_h + 2 + row_h + p;
+    list_h = H - y - gap - bottom;
+    if (list_h < 36)
+        list_h = H - y - gap - bottom;
+    if (list_h < 36)
+        list_h = 36;
+    tunnel_place(TUN_ID_LIST, p, y, cw, list_h);
+    y += list_h + gap;
+
+    tunnel_place(TUN_ID_LBL_ADD, p, y, cw, row_h);
+    y += row_h + gap;
+    tunnel_place(TUN_ID_LBL_SRC, p, y + 3, lbl_w, row_h);
+    tunnel_place(TUN_ID_SOURCE, p + lbl_w + gap, y,
+                 cw - lbl_w - gap - btn_w - gap, edit_h);
+    tunnel_place(TUN_ID_ADD, W - p - btn_w, y, btn_w, edit_h);
+    y += edit_h + gap;
+    tunnel_place(TUN_ID_LBL_DST, p, y + 3, lbl_w, row_h);
+    tunnel_place(TUN_ID_DEST, p + lbl_w + gap, y, cw - lbl_w - gap, edit_h);
+    y += edit_h + gap;
+
+    rw = cw / 3;
+    tunnel_place(TUN_ID_RAD_LOCAL, p, y, rw, row_h);
+    tunnel_place(TUN_ID_RAD_REMOTE, p + rw, y, rw, row_h);
+    tunnel_place(TUN_ID_RAD_DYNAMIC, p + 2 * rw, y, rw, row_h);
+    y += row_h + 2;
+    tunnel_place(TUN_ID_RAD_AUTO, p, y, rw, row_h);
+    tunnel_place(TUN_ID_RAD_V4, p + rw, y, rw, row_h);
+    tunnel_place(TUN_ID_RAD_V6, p + 2 * rw, y, rw, row_h);
+}
+
+static void tunnel_panel_remove_forwarding(void)
+{
+    WinGuiSeat *wgs = g_tunnel_wgs;
+    int sel;
+    char *key;
+
+    if (!wgs || !wgs->conf)
+        return;
+    sel = (int)SendMessageW(g_tun_list, LB_GETCURSEL, 0, 0);
+    if (sel == LB_ERR) {
+        MessageBeep(MB_OK);
+        return;
+    }
+    key = conf_get_str_nthstrkey(wgs->conf, CONF_portfwd, sel);
+    if (key) {
+        conf_del_str_str(wgs->conf, CONF_portfwd, key);
+        tunnel_panel_apply_backend();
+        tunnel_panel_refresh_contents();
+    }
+}
+
+static void tunnel_panel_add_forwarding(void)
+{
+    WinGuiSeat *wgs = g_tunnel_wgs;
+    wchar_t *wsrc, *wdst;
+    char *src, *dst, *key, *val;
+    const char *family, *type;
+    bool dynamic, remote;
+    HWND h;
+
+    if (!wgs || !wgs->conf)
+        return;
+
+    wsrc = GetDlgItemTextW_alloc(g_tunnel_hwnd, TUN_ID_SOURCE);
+    wdst = GetDlgItemTextW_alloc(g_tunnel_hwnd, TUN_ID_DEST);
+    src = dup_wc_to_mb(DEFAULT_CODEPAGE, wsrc ? wsrc : L"", "?");
+    dst = dup_wc_to_mb(DEFAULT_CODEPAGE, wdst ? wdst : L"", "?");
+    sfree(wsrc);
+    sfree(wdst);
+
+    if (!*src) {
+        message_box_i18n(tab_frame_hwnd,
+                         "You need to specify a source port number",
+                         "PuTTY", MB_ICONWARNING | MB_OK);
+        goto out;
+    }
+
+    h = GetDlgItem(g_tunnel_hwnd, TUN_ID_RAD_DYNAMIC);
+    dynamic = h && SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    h = GetDlgItem(g_tunnel_hwnd, TUN_ID_RAD_REMOTE);
+    remote = !dynamic && h &&
+        SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED;
+
+    if (!dynamic && (!*dst || !strchr(dst, ':'))) {
+        message_box_i18n(tab_frame_hwnd,
+                         "You need to specify a destination address\n"
+                         "in the form \"host.name:port\"",
+                         "PuTTY", MB_ICONWARNING | MB_OK);
+        goto out;
+    }
+
+    h = GetDlgItem(g_tunnel_hwnd, TUN_ID_RAD_V4);
+    if (h && SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+        family = "4";
+    } else {
+        h = GetDlgItem(g_tunnel_hwnd, TUN_ID_RAD_V6);
+        family = (h && SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED) ?
+            "6" : "";
+    }
+    type = dynamic ? "L" : remote ? "R" : "L";
+    key = dupcat(family, type, src);
+    val = dynamic ? dupstr("D") : dupstr(dst);
+
+    if (conf_get_str_str_opt(wgs->conf, CONF_portfwd, key)) {
+        message_box_i18n(tab_frame_hwnd, "Specified forwarding already exists",
+                         "PuTTY", MB_ICONWARNING | MB_OK);
+    } else {
+        conf_set_str_str(wgs->conf, CONF_portfwd, key, val);
+        tunnel_panel_apply_backend();
+        tunnel_panel_refresh_contents();
+    }
+    sfree(key);
+    sfree(val);
+  out:
+    sfree(src);
+    sfree(dst);
+}
+
+static LRESULT CALLBACK TunnelPanelProc(HWND hwnd, UINT message,
+                                        WPARAM wParam, LPARAM lParam)
+{
+    switch (message) {
+      case WM_SIZE:
+        if (hwnd == g_tunnel_hwnd)
+            tunnel_panel_place_controls();
+        return 0;
+
+      case WM_CTLCOLORSTATIC:
+      case WM_CTLCOLORBTN:
+        SetBkColor((HDC)wParam, GetSysColor(COLOR_BTNFACE));
+        return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
+
+      case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc;
+
+        GetClientRect(hwnd, &rc);
+        FillRect(hdc, &rc, GetSysColorBrush(COLOR_BTNFACE));
+        if (!g_tunnel_supported) {
+            HFONT oldf = SelectObject(hdc, tab_label_font());
+            wchar_t *w = dup_mb_to_wc(CP_UTF8, "不支持");
+
+            if (w) {
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, GetSysColor(COLOR_BTNTEXT));
+                DrawTextW(hdc, w, -1, &rc,
+                          DT_CENTER | DT_VCENTER | DT_SINGLELINE |
+                          DT_NOPREFIX);
+                sfree(w);
+            }
+            SelectObject(hdc, oldf);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+      }
+
+      case WM_COMMAND: {
+        int id = LOWORD(wParam);
+
+        if (HIWORD(wParam) == BN_CLICKED) {
+            if (id == TUN_ID_LACCEPT || id == TUN_ID_RACCEPT) {
+                WinGuiSeat *wgs = g_tunnel_wgs;
+
+                if (wgs && wgs->conf) {
+                    HWND ctl = GetDlgItem(hwnd, id);
+                    bool checked = ctl &&
+                        SendMessageW(ctl, BM_GETCHECK, 0, 0) == BST_CHECKED;
+
+                    conf_set_bool(wgs->conf,
+                                  id == TUN_ID_LACCEPT ?
+                                  CONF_lport_acceptall : CONF_rport_acceptall,
+                                  checked);
+                    tunnel_panel_apply_backend();
+                }
+                return 0;
+            }
+            if (id == TUN_ID_REMOVE) {
+                tunnel_panel_remove_forwarding();
+                return 0;
+            }
+            if (id == TUN_ID_ADD) {
+                tunnel_panel_add_forwarding();
+                return 0;
+            }
+        }
+        return 0;
+      }
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+static void tunnel_panel_create_controls(void)
+{
+    g_tun_laccept = tunnel_make_control(
+        L"BUTTON", "Local ports accept connections from other hosts",
+        BS_AUTOCHECKBOX | WS_TABSTOP, 0, TUN_ID_LACCEPT);
+    g_tun_raccept = tunnel_make_control(
+        L"BUTTON", "Remote ports do the same (SSH-2 only)",
+        BS_AUTOCHECKBOX | WS_TABSTOP, 0, TUN_ID_RACCEPT);
+    tunnel_make_control(L"STATIC", "Forwarded ports:",
+                        SS_LEFT | SS_CENTERIMAGE, 0, TUN_ID_LBL_PORTS);
+    g_tun_remove = tunnel_make_control(
+        L"BUTTON", "Remove", BS_PUSHBUTTON | WS_TABSTOP, 0, TUN_ID_REMOVE);
+    g_tun_list = tunnel_make_control(
+        L"LISTBOX", NULL,
+        LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_HSCROLL |
+        WS_TABSTOP, WS_EX_CLIENTEDGE, TUN_ID_LIST);
+    tunnel_make_control(L"STATIC", "Add new forwarded port:",
+                        SS_LEFT | SS_CENTERIMAGE, 0, TUN_ID_LBL_ADD);
+    tunnel_make_control(L"STATIC", "Source port",
+                        SS_LEFT | SS_CENTERIMAGE, 0, TUN_ID_LBL_SRC);
+    g_tun_source = tunnel_make_control(
+        L"EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE,
+        TUN_ID_SOURCE);
+    g_tun_add = tunnel_make_control(
+        L"BUTTON", "Add", BS_PUSHBUTTON | WS_TABSTOP, 0, TUN_ID_ADD);
+    tunnel_make_control(L"STATIC", "Destination",
+                        SS_LEFT | SS_CENTERIMAGE, 0, TUN_ID_LBL_DST);
+    g_tun_dest = tunnel_make_control(
+        L"EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE,
+        TUN_ID_DEST);
+
+    g_tun_rad_local = tunnel_make_control(
+        L"BUTTON", "Local", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,
+        0, TUN_ID_RAD_LOCAL);
+    g_tun_rad_remote = tunnel_make_control(
+        L"BUTTON", "Remote", BS_AUTORADIOBUTTON | WS_TABSTOP,
+        0, TUN_ID_RAD_REMOTE);
+    g_tun_rad_dynamic = tunnel_make_control(
+        L"BUTTON", "Dynamic", BS_AUTORADIOBUTTON | WS_TABSTOP,
+        0, TUN_ID_RAD_DYNAMIC);
+    g_tun_rad_auto = tunnel_make_control(
+        L"BUTTON", "Auto", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,
+        0, TUN_ID_RAD_AUTO);
+    g_tun_rad_v4 = tunnel_make_control(
+        L"BUTTON", "IPv4", BS_AUTORADIOBUTTON | WS_TABSTOP,
+        0, TUN_ID_RAD_V4);
+    g_tun_rad_v6 = tunnel_make_control(
+        L"BUTTON", "IPv6", BS_AUTORADIOBUTTON | WS_TABSTOP,
+        0, TUN_ID_RAD_V6);
+
+    SendMessageW(g_tun_rad_local, BM_SETCHECK, BST_CHECKED, 0);
+    SendMessageW(g_tun_rad_auto, BM_SETCHECK, BST_CHECKED, 0);
+}
+
+static void tunnel_panel_create(HWND parent)
+{
+    static bool registered = false;
+
+    if (!registered) {
+        WNDCLASSW wc;
+
+        memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc = TunnelPanelProc;
+        wc.hInstance = hinst;
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"PuTTYTunnelPanel";
+        if (!RegisterClassW(&wc))
+            return;
+        registered = true;
+    }
+
+    g_tunnel_hwnd = CreateWindowExW(
+        WS_EX_CLIENTEDGE, L"PuTTYTunnelPanel", L"",
+        WS_CHILD | WS_CLIPCHILDREN,
+        0, 0, 10, 10, parent, NULL, hinst, NULL);
+    if (!g_tunnel_hwnd)
+        return;
+    tunnel_panel_create_controls();
+    tunnel_panel_place_controls();
+}
+
+/* Re-read the active session's tunnel settings into the controls; used
+ * after the session's configuration changes elsewhere. */
+static void tunnel_panel_reload(void)
+{
+    if (!g_tunnel_visible || !g_tunnel_hwnd || !IsWindow(g_tunnel_hwnd))
+        return;
+    tunnel_panel_refresh_contents();
+}
+
+/*
+ * Place the tunnel panel over the shared left partition and refresh its
+ * contents for the active session, or hide it when rc is NULL.
+ */
+static void tunnel_panel_layout(WinGuiSeat *wgs, const RECT *rc)
+{
+    if (!g_tunnel_visible || !rc || !tab_frame_hwnd) {
+        if (g_tunnel_hwnd && IsWindow(g_tunnel_hwnd))
+            ShowWindow(g_tunnel_hwnd, SW_HIDE);
+        g_tunnel_contents_valid = false;
+        return;
+    }
+
+    if (!g_tunnel_hwnd || !IsWindow(g_tunnel_hwnd)) {
+        tunnel_panel_create(tab_frame_hwnd);
+        if (!g_tunnel_hwnd)
+            return;
+    }
+
+    if (!g_tunnel_contents_valid || g_tunnel_wgs != wgs) {
+        bool changed = (g_tunnel_wgs != wgs);
+
+        g_tunnel_wgs = wgs;
+        if (changed) {
+            SetWindowTextW(g_tun_source, L"");
+            SetWindowTextW(g_tun_dest, L"");
+            SendMessageW(g_tun_rad_local, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageW(g_tun_rad_remote, BM_SETCHECK, BST_UNCHECKED, 0);
+            SendMessageW(g_tun_rad_dynamic, BM_SETCHECK, BST_UNCHECKED, 0);
+            SendMessageW(g_tun_rad_auto, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageW(g_tun_rad_v4, BM_SETCHECK, BST_UNCHECKED, 0);
+            SendMessageW(g_tun_rad_v6, BM_SETCHECK, BST_UNCHECKED, 0);
+        }
+        tunnel_panel_refresh_contents();
+        g_tunnel_contents_valid = true;
+    }
+
+    SetWindowPos(g_tunnel_hwnd, NULL, rc->left, rc->top,
+                 rc->right - rc->left, rc->bottom - rc->top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    tunnel_panel_place_controls();
+    ShowWindow(g_tunnel_hwnd, SW_SHOWNA);
+}
+
 /*
  * The item editor. The list on the left shows what is defined, in the
  * order the row will use; picking one fills in its name and text on the
@@ -3377,7 +3892,7 @@ static int frame_side_panel_width(const RECT *fr)
 
     if (!tab_frame_hwnd || !fr)
         return 0;
-    w = sftpgui_panel_width();
+    w = g_tunnel_visible ? TUNNEL_PANEL_WIDTH : sftpgui_panel_width();
     if (w <= 0)
         return 0;
     maxw = (fr->right - fr->left) - 160;
@@ -3396,6 +3911,44 @@ static int frame_side_panel_width(const RECT *fr)
 static int frame_side_left(const RECT *fr)
 {
     return frame_side_panel_width(fr);
+}
+
+/* Draw the strip at the top of the left-hand partition naming the panel
+ * currently on show there. */
+static void side_panel_header_paint(HDC hdc, const RECT *fr)
+{
+    int w = frame_side_panel_width(fr);
+    int h = side_panel_header_height();
+    RECT hr, line;
+    HFONT oldf;
+    wchar_t *title;
+
+    if (w <= 0 || fr->bottom <= h)
+        return;
+    hr.left = 0;
+    hr.top = 0;
+    hr.right = w;
+    hr.bottom = h;
+
+    oldf = SelectObject(hdc, tab_label_font());
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, GetSysColor(COLOR_BTNTEXT));
+    title = i18n_lookup_w(g_tunnel_visible ?
+                          "Tunnel Management Panel" : "File Transfer Panel");
+    if (!title)
+        title = dup_mb_to_wc(CP_UTF8, g_tunnel_visible ?
+                             "Tunnel Management Panel" :
+                             "File Transfer Panel");
+    if (title) {
+        DrawTextW(hdc, title, -1, &hr,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        sfree(title);
+    }
+    SelectObject(hdc, oldf);
+
+    line = hr;
+    line.top = line.bottom - 1;
+    FillRect(hdc, &line, GetSysColorBrush(COLOR_3DSHADOW));
 }
 
 /*
@@ -4030,6 +4583,7 @@ static void tab_relayout(void)
      */
     {
         Backend *active_be = NULL;
+        WinGuiSeat *active_wgs = NULL;
         bool supported = false;
         const wchar_t *label = NULL;
         const char *sessname = NULL;
@@ -4040,6 +4594,7 @@ static void tab_relayout(void)
             tab_list[tab_active]) {
             WinGuiSeat *aw = tab_list[tab_active];
 
+            active_wgs = aw;
             tab_label(tab_active, labelbuf, lenof(labelbuf));
             label = labelbuf;
             sessname = aw->sessname;
@@ -4049,18 +4604,39 @@ static void tab_relayout(void)
             }
         }
 
-        if (panel_w > 0) {
-            RECT pr;
-
-            pr.left = 0;
-            pr.top = 0;
-            pr.right = panel_w;
-            pr.bottom = fr.bottom;
-            sftpgui_frame_layout(tab_frame_hwnd, active_be, supported,
-                                 label, sessname, &pr);
-        } else {
+        if (g_tunnel_visible) {
             sftpgui_frame_layout(tab_frame_hwnd, active_be, supported,
                                  label, sessname, NULL);
+            if (panel_w > 0) {
+                RECT pr;
+
+                pr.left = 0;
+                pr.top = side_panel_header_height();
+                pr.right = panel_w;
+                pr.bottom = fr.bottom;
+                if (pr.bottom < pr.top)
+                    pr.bottom = pr.top;
+                tunnel_panel_layout(active_wgs, &pr);
+            } else {
+                tunnel_panel_layout(active_wgs, NULL);
+            }
+        } else {
+            tunnel_panel_layout(active_wgs, NULL);
+            if (panel_w > 0) {
+                RECT pr;
+
+                pr.left = 0;
+                pr.top = side_panel_header_height();
+                pr.right = panel_w;
+                pr.bottom = fr.bottom;
+                if (pr.bottom < pr.top)
+                    pr.bottom = pr.top;
+                sftpgui_frame_layout(tab_frame_hwnd, active_be, supported,
+                                     label, sessname, &pr);
+            } else {
+                sftpgui_frame_layout(tab_frame_hwnd, active_be, supported,
+                                     label, sessname, NULL);
+            }
         }
     }
 
@@ -5474,6 +6050,7 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         SelectObject(hdc, oldf);
         batch_panel_paint(hdc);
         quick_panel_paint(hdc);
+        side_panel_header_paint(hdc, &fr);
         EndPaint(hwnd, &ps);
         return 0;
       }
@@ -5740,6 +6317,11 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
                           MF_BYCOMMAND |
                           (sftpgui_panel_is_visible() ?
                            MF_CHECKED : MF_UNCHECKED));
+            EnableMenuItem((HMENU)wParam, IDM_TUNNEL_PANEL,
+                           MF_BYCOMMAND | MF_ENABLED);
+            CheckMenuItem((HMENU)wParam, IDM_TUNNEL_PANEL,
+                          MF_BYCOMMAND |
+                          (g_tunnel_visible ? MF_CHECKED : MF_UNCHECKED));
         } else if ((HMENU)wParam == frame_tab_menu) {
             /*
              * Reconnect makes sense only for a session whose
@@ -6063,8 +6645,30 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
              */
             bool show = !sftpgui_panel_is_visible();
 
+            if (show) {
+                /* The two panels share the same partition. */
+                g_tunnel_visible = false;
+                gui_prefs_set_tunnel_show(false);
+            }
             gui_prefs_set_file_transfer_show(show);
             sftpgui_panel_set_visible(show);
+            tab_relayout();
+            return 0;
+        }
+        if ((wParam & ~0xF) == IDM_TUNNEL_PANEL) {
+            /*
+             * Toggle the tunnel management partition, which reuses the
+             * area of the file transfer panel; showing it hides the
+             * file transfer panel (and vice versa).
+             */
+            bool show = !g_tunnel_visible;
+
+            if (show) {
+                sftpgui_panel_set_visible(false);
+                gui_prefs_set_file_transfer_show(false);
+            }
+            g_tunnel_visible = show;
+            gui_prefs_set_tunnel_show(show);
             tab_relayout();
             return 0;
         }
@@ -6131,6 +6735,8 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         tab_frame_hwnd = NULL;
         g_batch_edit = NULL;
         g_batch_h = 0;
+        g_tunnel_hwnd = NULL;
+        g_tunnel_contents_valid = false;
         g_quick_edit_btn = NULL;
         g_quick_combo = NULL;
         g_quick_btn = NULL;
@@ -6310,6 +6916,8 @@ static void frame_build_menu(void)
              "Show &Quick Input Panel");
     menu_add(sm, MF_ENABLED | MF_CHECKED, IDM_XFER_PANEL,
              "Show File &Transfer Panel");
+    menu_add(sm, MF_ENABLED, IDM_TUNNEL_PANEL,
+             "Show &Tunnel Management Panel");
     AppendMenu(sm, MF_SEPARATOR, 0, 0);
     menu_add(sm, MF_ENABLED, IDM_PREFERENCES, "&Preferences...");
     AppendMenu(sm, MF_SEPARATOR, 0, 0);
@@ -6347,8 +6955,11 @@ static void frame_build_menu(void)
 
     frame_build_saved_menu();
 
-    /* Restore the remembered visibility of the file transfer panel. */
-    sftpgui_panel_set_visible(gui_prefs_get()->file_transfer_show);
+    /* Restore the remembered visibility of the side panel. The tunnel
+     * panel and the file transfer panel share the same partition. */
+    g_tunnel_visible = gui_prefs_get()->tunnel_show;
+    sftpgui_panel_set_visible(!g_tunnel_visible &&
+                              gui_prefs_get()->file_transfer_show);
 }
 
 /*
@@ -8197,6 +8808,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                     }
                 }
             }
+            if (g_tunnel_wgs == wgs) {
+                g_tunnel_wgs = NULL;
+                g_tunnel_contents_valid = false;
+            }
             wgs_cleanup(wgs);
         }
         return 0;
@@ -8366,6 +8981,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             /* Pass new config data to the back end */
             if (wgs->backend)
                 backend_reconfig(wgs->backend, wgs->conf);
+
+            /* The tunnel panel lists the session's configured tunnels. */
+            if (g_tunnel_visible)
+                tunnel_panel_reload();
 
             /* Screen size changed ? */
             if (conf_get_int(wgs->conf, CONF_height) !=

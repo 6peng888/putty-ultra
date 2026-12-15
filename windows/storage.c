@@ -1421,6 +1421,9 @@ static void gui_prefs_set_line(struct gui_prefs *prefs,
     else if (namelen == strlen("file_transfer_show") &&
              !memcmp(line, "file_transfer_show", namelen))
         prefs->file_transfer_show = value;
+    else if (namelen == strlen("tunnel_show") &&
+             !memcmp(line, "tunnel_show", namelen))
+        prefs->tunnel_show = value;
     else if (namelen == strlen("open_main_window") &&
              !memcmp(line, "open_main_window", namelen))
         prefs->open_main_window = value;
@@ -1438,6 +1441,7 @@ void gui_prefs_load(struct gui_prefs *prefs)
     prefs->batch_input_send_ctrl_enter = true;
     prefs->quick_input_show = false;
     prefs->file_transfer_show = false;
+    prefs->tunnel_show = false;
     prefs->open_main_window = false;
 
     sb = read_arrangement_file(GUI_PREFS_FILE);
@@ -1517,6 +1521,8 @@ void gui_prefs_save(const struct gui_prefs *prefs)
     put_fmt(sb, "quick_input_show=%d\r\n", prefs->quick_input_show ? 1 : 0);
     put_fmt(sb, "file_transfer_show=%d\r\n",
             prefs->file_transfer_show ? 1 : 0);
+    put_fmt(sb, "tunnel_show=%d\r\n",
+            prefs->tunnel_show ? 1 : 0);
     put_fmt(sb, "open_main_window=%d\r\n",
             prefs->open_main_window ? 1 : 0);
     write_arrangement_file(GUI_PREFS_FILE, sb);
