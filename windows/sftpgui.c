@@ -1,8 +1,7 @@
 /*
- * sftpgui.c - two-pane SFTP browser and file transfer window for the
- * Windows GUI.
+ * sftpgui.c - the embedded file transfer panel for the Windows GUI.
  *
- * The window does not dial a second connection. It asks the SSH
+ * The panel does not dial a second connection. It asks the SSH
  * backend of an existing session for an extra 'session' channel (see
  * ssh_open_session_channel) and starts the "sftp" subsystem on it, so
  * the user is never asked for a password again.
@@ -10,15 +9,17 @@
  * Everything is asynchronous: SFTP bytes arrive through the Channel
  * implementation below, are reassembled into complete SFTP packets and
  * handed to whichever request asked for them. There is no blocking
- * receive anywhere, so the window stays responsive and the terminal
+ * receive anywhere, so the panel stays responsive and the terminal
  * keeps working while a transfer runs.
  *
- * One window holds a tab per session, each tab being a page: a whole
- * two-pane view in a child window. Each page owns one SFTP conversation,
- * with a request table of its own (see sftp_client_new in ssh/sftp.c), so
- * every session in the program can browse and transfer at the same time
- * without the pages interfering. Every entry point selects its page's
- * conversation before touching ssh/sftp.c.
+ * Each session has its own child window on the left-hand side of the
+ * session frame: the remote directory above, the upload, download and
+ * cancel buttons in the middle, and the local directory below. Each
+ * panel owns one SFTP conversation, with a request table of its own
+ * (see sftp_client_new in ssh/sftp.c), so every session in the program
+ * can browse and transfer at the same time without the panels
+ * interfering. Every entry point selects its panel's conversation
+ * before touching ssh/sftp.c.
  */
 
 #include <stdio.h>
@@ -56,37 +57,39 @@
 
 #define SG_ID_L_LABEL    1100
 #define SG_ID_L_PATH     1101
-#define SG_ID_L_UP       1102
 #define SG_ID_L_LIST     1103
-#define SG_ID_L_REFRESH  1104
 #define SG_ID_L_FILTER   1105
 #define SG_ID_L_BMARK    1106
+#define SG_ID_L_BOX      1107
 #define SG_ID_R_LABEL    1110
 #define SG_ID_R_PATH     1111
-#define SG_ID_R_UP       1112
 #define SG_ID_R_LIST     1113
-#define SG_ID_R_REFRESH  1114
 #define SG_ID_R_FILTER   1115
 #define SG_ID_R_BMARK    1116
-#define SG_ID_UPLOAD     1120
-#define SG_ID_DOWNLOAD   1121
-#define SG_ID_CANCEL     1123
+#define SG_ID_R_BOX      1117
 #define SG_ID_STATUS     1131
 #define SG_ID_STATS      1132
+#define SG_ID_STATUS_BOX 1134
+
+/* Controls of the shared function bar in the root panel. */
+#define SG_ID_ROOT_MSG        1200
+#define SG_ID_ROOT_PROTO      1201
+#define SG_ID_ROOT_CONNECT    1202
+#define SG_ID_ROOT_DISCONNECT 1203
+#define SG_ID_ROOT_REFRESH    1204
+#define SG_ID_ROOT_CANCEL     1206
 
 /* Items of the list views' context menu. */
 #define SG_ID_CTX_XFER   1140
 #define SG_ID_CTX_DELETE 1141
 #define SG_ID_CTX_RENAME 1142
 
-#define SG_CLASSNAME L"PuTTYSftpWindow"     /* one session's page */
-#define SG_FRAME_CLASS L"PuTTYSftpFrame"    /* the tabbed window */
+#define SG_CLASSNAME L"PuTTYSftpWindow"     /* one session's connection page */
+#define SG_ROOT_CLASS L"PuTTYSftpPanel"     /* the shared main-window panel */
 
-/* Geometry of the tab strip, in pixels at 96dpi. */
-#define SG_TABSTRIP_H   26
-#define SG_TAB_PAD      10      /* text padding inside a tab */
-#define SG_TAB_CLOSE_W  16      /* the "x" at the right-hand end */
-#define SG_TAB_GAP      3
+/* The panel's fixed width, and the narrowest width its controls need. */
+#define SG_PANEL_WIDTH      300
+#define SG_LAYOUT_MIN_W     280
 
 /* Timer that keeps the transfer readout ticking while a batch runs. */
 #define SG_TIMER_PROGRESS 1
@@ -207,7 +210,7 @@ struct SgEntry {
 };
 
 struct SgPane {
-    HWND label, path, up, refresh, bmark, list;
+    HWND label, path, bmark, list;
     HWND filtlabel, filtbox;    /* the filter row above the list */
     char *cwd;                  /* UTF-8 */
 
@@ -301,6 +304,8 @@ struct SftpGui {
     bool scp;                   /* SCP mode instead of SFTP */
     Backend *be;                /* cleared when the session goes away */
 
+    int scroll_x;               /* horizontal scroll offset */
+
     SshChannel *sc;             /* the SFTP subsystem channel */
     struct SgChan *schan;       /* its Channel wrapper */
     bool chan_open, subsys_ok;
@@ -344,7 +349,7 @@ struct SftpGui {
     int nbatch, batch_pos;
 
     struct SgPane lcl, rmt;     /* local and remote panes */
-    HWND btn_upload, btn_download, btn_cancel;
+    RECT rmt_box_rect, lcl_box_rect;
     HWND status;                /* what the transfer is doing, on the left */
     HWND stats;                 /* counts, rate and time, on the right */
 
@@ -409,8 +414,7 @@ struct SftpGui {
     uint64_t cur_size;
     bool any_error;
     bool fatal_shown;           /* don't let a later error overwrite one */
-    bool dead;                  /* the session behind this page has gone;
-                                 * its tab is struck through */
+    bool connected_announced;   /* the Connected status has been shown */
 
     /*
      * Short read in the middle of a download: if the server ever
@@ -424,16 +428,32 @@ struct SftpGui {
     /* This page's own SFTP request table (see ssh/sftp.h). */
     struct sftp_client *sftpc;
 
-    struct SgFrame *frame;      /* the tabbed window this page lives in */
-    wchar_t *tab_label;         /* caption of this page's tab */
-
-    SftpGui *next;              /* the open pages, in tab order */
+    SftpGui *next;              /* the open pages, in panel order */
 };
 
-static SftpGui *sg_windows;     /* every open page, in tab order */
+static SftpGui *sg_windows;     /* every open connection page */
 static const char *sg_startup_error;
-static bool sg_pending_scp;     /* mode for the window being created */
+static bool sg_pending_scp;     /* mode for the page being created */
 static const char *sg_pending_sessname; /* saved session it belongs to */
+
+/*
+ * The main-window partition itself: one child window of the session
+ * frame, shared by every session tab. It holds either the active
+ * session's connection page or a placeholder with the protocol chooser.
+ * Hiding the partition only hides this root window; the connection pages
+ * stay alive as its hidden children.
+ */
+static HWND sg_root_hwnd;
+static HWND sg_root_msg, sg_root_proto, sg_root_connect, sg_root_disconnect;
+static HWND sg_root_refresh, sg_root_cancel;
+static HWND sg_frame_parent;    /* the session frame the root lives in */
+static bool sg_panel_visible;   /* the user has the function panel shown */
+static int sg_panel_w = SG_PANEL_WIDTH;
+static Backend *sg_active_be;   /* session whose tab is active now */
+static bool sg_active_supported;
+static wchar_t *sg_active_label;
+static char *sg_active_sessname;
+static bool sg_root_destroying;
 
 static SftpGui *sg_by_client(struct sftp_client *client)
 {
@@ -451,42 +471,23 @@ static SftpGui *sg_by_backend(Backend *be)
     return NULL;
 }
 
-/*
- * The one tabbed window all the pages live in. Each page is a whole
- * two-pane transfer view in a child window; only the active one is
- * visible.
- */
-typedef struct SgFrame SgFrame;
-struct SgFrame {
-    HWND hwnd;
-    int strip_h;
-    SftpGui *active;
-    bool destroying;
-
-    /* Dragging a tab sideways to reorder it. */
-    bool dragging, drag_moved;
-    SftpGui *drag_page;
-    POINT drag_start;
-};
-
-static SgFrame *sg_frame;
-
-static HWND sg_frame_get(void);
-static void sg_frame_activate(SftpGui *g);
-static void sg_frame_forget(SftpGui *g);
-static void sg_frame_update_title(SgFrame *f);
-
 /* ----------------------------------------------------------------------
  * Forward declarations for the mutually recursive parts.
  */
 static void sg_local_refresh(SftpGui *g);
 static void sg_remote_refresh(SftpGui *g);
+static void sg_local_combo_build(SftpGui *g);
+static void sg_remote_combo_build(SftpGui *g);
 static void sg_remote_goto(SftpGui *g, const char *path);
 static void sg_process_inbuf(SftpGui *g);
 static void sg_xfer_fail(SftpGui *g, const char *why);
 static void sg_xfer_next(SftpGui *g);
 static void sg_set_busy(SftpGui *g, bool busy);
 static void sg_update_transfer_buttons(SftpGui *g);
+static void sg_do_upload(SftpGui *g);
+static void sg_do_download(SftpGui *g);
+static void sg_do_cancel(SftpGui *g);
+static SftpGui *sg_active_page(void);
 static void sg_lv_fill(struct SgPane *p, struct SgEntry *ents, int n);
 static void sg_entries_free(struct SgEntry *ents, int n);
 static void sg_remote_fill(SftpGui *g);
@@ -501,6 +502,12 @@ static void sg_del_run(SftpGui *g);
 static void sg_del_free(SftpGui *g);
 static void sg_del_push(SftpGui *g, const char *path, bool is_dir);
 static LRESULT CALLBACK SgWndProc(HWND, UINT, WPARAM, LPARAM);
+static LRESULT CALLBACK SgRootProc(HWND, UINT, WPARAM, LPARAM);
+static HWND sg_root_get(HWND parent);
+static void sg_root_sync(void);
+static void sg_root_layout(void);
+static void sg_connect(HWND parent, Backend *be, bool scp,
+                       const wchar_t *tab_label, const char *sessname);
 
 /* ----------------------------------------------------------------------
  * Small helpers.
@@ -1172,8 +1179,8 @@ static void sg_bm_load(SftpGui *g)
     strbuf_free(sb);
 }
 
-/* The "Bookmark" button: save the pane's directory, or unsave it if it
- * is saved already. */
+/* One pane's "Bookmark" button: save that pane's directory, or unsave it
+ * if it is saved already. */
 static void sg_bm_toggle(SftpGui *g, bool is_local)
 {
     struct SgPane *p = is_local ? &g->lcl : &g->rmt;
@@ -1188,11 +1195,6 @@ static void sg_bm_toggle(SftpGui *g, bool is_local)
     }
     sg_bm_save(g);
 
-    /*
-     * Bookmarks are kept with the session, so a session that was never
-     * saved has nowhere to keep them; say so rather than let them
-     * quietly disappear with the window.
-     */
     if (!g->sessname)
         sg_status(g, i18n_or("This session is not saved, so its bookmarks "
                              "last only as long as this window."));
@@ -1660,12 +1662,13 @@ static int sg_selected_count(struct SgPane *p, bool from_local)
  */
 static void sg_update_transfer_buttons(SftpGui *g)
 {
-    if (!g->btn_upload || !g->btn_download)
+    if (!sg_root_cancel && !sg_root_refresh)
         return;
-    EnableWindow(g->btn_upload,
-                 !g->busy && sg_selected_count(&g->lcl, true) > 0);
-    EnableWindow(g->btn_download,
-                 !g->busy && sg_selected_count(&g->rmt, false) > 0);
+    if (!g || g != sg_active_page())
+        return;
+    EnableWindow(sg_root_cancel, g->busy);
+    if (sg_root_refresh)
+        EnableWindow(sg_root_refresh, !g->busy);
 }
 
 /* ----------------------------------------------------------------------
@@ -2551,11 +2554,6 @@ static void sg_set_busy(SftpGui *g, bool busy)
 {
     g->busy = busy;
     sg_update_transfer_buttons(g);
-    EnableWindow(g->btn_cancel, busy);
-    EnableWindow(g->rmt.up, !busy);
-    EnableWindow(g->lcl.up, !busy);
-    EnableWindow(g->rmt.refresh, !busy);
-    EnableWindow(g->lcl.refresh, !busy);
 
     /* The progress readout is driven by this timer while a transfer
      * runs, so that it keeps ticking whatever the data flow does. */
@@ -3617,6 +3615,10 @@ static void sg_exec_done(SftpGui *g)
             g->rents_size = n;
             sg_set_text(g->rmt.path, g->rmt.cwd);
             sg_remote_fill(g);
+            if (!g->connected_announced) {
+                g->connected_announced = true;
+                sg_status(g, g->scp ? "SCP 已连接" : "SFTP 已连接");
+            }
         }
     }
 
@@ -3650,7 +3652,8 @@ static void sg_got_version(SftpGui *g, struct sftp_packet *pktin)
         sg_status(g, "服务器不支持所需的 SFTP 协议版本");
         return;
     }
-    sg_status(g, i18n_or("Connected."));
+    sg_status(g, g->scp ? "SCP 已连接" : "SFTP 已连接");
+    g->connected_announced = true;
     g->pend = SG_P_NONE;
     g->subsys_ok = true;
     /* Start where the user's login puts them. */
@@ -4127,7 +4130,6 @@ static void sg_fatal(SftpGui *g, const char *msg)
     if (g->fatal_shown)
         return;                         /* keep the first, more useful one */
     g->fatal_shown = true;
-    g->dead = true;
     g->subsys_ok = false;
     g->chan_open = false;
     g->pend = SG_P_NONE;
@@ -4141,17 +4143,14 @@ static void sg_fatal(SftpGui *g, const char *msg)
     sg_tasks_free(g);
     sg_del_free(g);
     g->busy = false;
-    EnableWindow(g->btn_upload, FALSE);
-    EnableWindow(g->btn_download, FALSE);
-    EnableWindow(g->btn_cancel, FALSE);
-    EnableWindow(g->rmt.up, FALSE);
-    EnableWindow(g->lcl.up, FALSE);
-    EnableWindow(g->rmt.refresh, FALSE);
-    EnableWindow(g->lcl.refresh, FALSE);
     sg_status(g, msg);
-    /* The tab goes struck through, the way a closed session's tab does. */
-    if (g->frame)
-        InvalidateRect(g->frame->hwnd, NULL, FALSE);
+
+    /*
+     * The connection is gone: drop its page so the shared panel falls
+     * back to the protocol chooser and Connect button.
+     */
+    if (!sg_root_destroying && g->hwnd && IsWindow(g->hwnd))
+        DestroyWindow(g->hwnd);
 }
 
 static void sg_list_activate(SftpGui *g, bool is_local)
@@ -5025,9 +5024,13 @@ static void sg_drop_menu(SftpGui *g, bool is_local, int idx)
      * Nothing was chosen: put the list back the way the user left it,
      * unless the menu was dismissed by going to another window.
      */
-    if (g->frame && GetForegroundWindow() == g->frame->hwnd) {
-        g->bm_local = is_local;
-        PostMessage(g->hwnd, WM_SG_NOTIFY, SG_CH_BM_RESHOW, 0);
+    {
+        HWND root = GetAncestor(g->hwnd, GA_ROOT);
+
+        if (root && GetForegroundWindow() == root) {
+            g->bm_local = is_local;
+            PostMessage(g->hwnd, WM_SG_NOTIFY, SG_CH_BM_RESHOW, 0);
+        }
     }
 }
 
@@ -5084,37 +5087,35 @@ static void sg_create_controls(SftpGui *g)
     const DWORD combo_style = CBS_DROPDOWN | CBS_AUTOHSCROLL |
         CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP;
 
-    g->lcl.label = sg_child(g, L"STATIC", "Local", SS_LEFT, 0, SG_ID_L_LABEL);
+    g->lcl.label = sg_child(g, L"STATIC", "目录",
+                            SS_LEFT | SS_CENTERIMAGE, 0, SG_ID_L_LABEL);
     g->lcl.path = sg_child(g, L"COMBOBOX", "", combo_style, 0, SG_ID_L_PATH);
     sg_subclass_combo(&g->lcl);
-    g->lcl.up = sg_child(g, L"BUTTON", "..", BS_PUSHBUTTON, 0, SG_ID_L_UP);
     g->lcl.bmark = sg_child(g, L"BUTTON", "Bookmark", BS_PUSHBUTTON, 0,
                             SG_ID_L_BMARK);
-    g->lcl.refresh = sg_child(g, L"BUTTON", "Refresh", BS_PUSHBUTTON, 0,
-                              SG_ID_L_REFRESH);
     g->lcl.list = sg_child(g, WC_LISTVIEWW, "",
                            LVS_REPORT | LVS_SHOWSELALWAYS | LVS_EDITLABELS,
                            WS_EX_CLIENTEDGE, SG_ID_L_LIST);
 
-    g->rmt.label = sg_child(g, L"STATIC", "Remote", SS_LEFT, 0, SG_ID_R_LABEL);
+    g->rmt.label = sg_child(g, L"STATIC", "目录",
+                            SS_LEFT | SS_CENTERIMAGE, 0, SG_ID_R_LABEL);
     g->rmt.path = sg_child(g, L"COMBOBOX", "", combo_style, 0, SG_ID_R_PATH);
     sg_subclass_combo(&g->rmt);
-    g->rmt.up = sg_child(g, L"BUTTON", "..", BS_PUSHBUTTON, 0, SG_ID_R_UP);
     g->rmt.bmark = sg_child(g, L"BUTTON", "Bookmark", BS_PUSHBUTTON, 0,
                             SG_ID_R_BMARK);
-    g->rmt.refresh = sg_child(g, L"BUTTON", "Refresh", BS_PUSHBUTTON, 0,
-                              SG_ID_R_REFRESH);
     g->rmt.list = sg_child(g, WC_LISTVIEWW, "",
                            LVS_REPORT | LVS_SHOWSELALWAYS | LVS_EDITLABELS,
                            WS_EX_CLIENTEDGE, SG_ID_R_LIST);
 
     /* One filter box per pane: each hides what it does not match. */
-    g->lcl.filtlabel = sg_child(g, L"STATIC", "Filter", SS_LEFT, 0, 0);
+    g->lcl.filtlabel = sg_child(g, L"STATIC", "筛选",
+                                SS_LEFT | SS_CENTERIMAGE, 0, 0);
     g->lcl.filtbox = sg_child(g, L"EDIT", "",
                               ES_LEFT | ES_AUTOHSCROLL | WS_TABSTOP,
                               WS_EX_CLIENTEDGE, SG_ID_L_FILTER);
     sg_subclass_filter(&g->lcl);
-    g->rmt.filtlabel = sg_child(g, L"STATIC", "Filter", SS_LEFT, 0, 0);
+    g->rmt.filtlabel = sg_child(g, L"STATIC", "筛选",
+                                SS_LEFT | SS_CENTERIMAGE, 0, 0);
     g->rmt.filtbox = sg_child(g, L"EDIT", "",
                               ES_LEFT | ES_AUTOHSCROLL | WS_TABSTOP,
                               WS_EX_CLIENTEDGE, SG_ID_R_FILTER);
@@ -5127,96 +5128,212 @@ static void sg_create_controls(SftpGui *g)
     sg_lv_columns(g->lcl.list);
     sg_lv_columns(g->rmt.list);
 
-    g->btn_upload = sg_child(g, L"BUTTON", "Upload ->", BS_PUSHBUTTON, 0,
-                             SG_ID_UPLOAD);
-    g->btn_download = sg_child(g, L"BUTTON", "<- Download", BS_PUSHBUTTON, 0,
-                               SG_ID_DOWNLOAD);
-    g->btn_cancel = sg_child(g, L"BUTTON", "Cancel Transfer", BS_PUSHBUTTON, 0,
-                             SG_ID_CANCEL);
-
     g->stats = sg_child(g, L"STATIC", "", SS_RIGHT | SS_CENTERIMAGE, 0,
                         SG_ID_STATS);
 
     g->status = sg_child(g, L"STATIC", "", SS_LEFT | SS_CENTERIMAGE |
                          SS_ENDELLIPSIS, 0, SG_ID_STATUS);
+}
 
-    EnableWindow(g->btn_cancel, FALSE);
-    sg_update_transfer_buttons(g);     /* nothing is selected yet */
+/*
+ * Draw a framed section in the panel background. A title, when given,
+ * sits across the top border line with the background masking the line
+ * behind it, like a classic group box.
+ */
+static void sg_draw_group(HDC hdc, const RECT *box, const char *title)
+{
+    RECT frame = *box;
+    HGDIOBJ oldfont = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, GetSysColor(COLOR_BTNTEXT));
+
+    if (title && *title) {
+        wchar_t *w = sg_w(title);
+        SIZE sz = { 0, 0 };
+        RECT tr, bg;
+        int cap_h = 16;
+
+        GetTextExtentPoint32W(hdc, w, (int)wcslen(w), &sz);
+        frame.top += cap_h / 2;
+        FrameRect(hdc, &frame, GetSysColorBrush(COLOR_3DSHADOW));
+
+        tr.left = box->left + 10;
+        tr.top = box->top;
+        tr.right = tr.left + sz.cx;
+        tr.bottom = tr.top + sz.cy;
+        bg = tr;
+        bg.left -= 2;
+        bg.right += 2;
+        bg.top -= 1;
+        bg.bottom += 1;
+        FillRect(hdc, &bg, GetSysColorBrush(COLOR_BTNFACE));
+        DrawTextW(hdc, w, -1, &tr,
+                  DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+        sfree(w);
+    } else {
+        FrameRect(hdc, &frame, GetSysColorBrush(COLOR_3DSHADOW));
+    }
+
+    SelectObject(hdc, oldfont);
+}
+
+/*
+ * The closed height of an editable combo box is taller than the push
+ * buttons beside it by default, because it includes its edit-field
+ * borders. Shrink the selection field until the whole control matches
+ * the buttons' height.
+ */
+static void sg_fit_combo_height(HWND combo, int target_h)
+{
+    RECT rc;
+    int h, sel;
+
+    if (!GetWindowRect(combo, &rc))
+        return;
+    h = rc.bottom - rc.top;
+    if (h <= target_h)
+        return;
+    sel = (int)SendMessageW(combo, CB_GETITEMHEIGHT, (WPARAM)-1, 0);
+    if (sel == CB_ERR)
+        return;
+    sel -= h - target_h;
+    if (sel < 1)
+        sel = 1;
+    SendMessageW(combo, CB_SETITEMHEIGHT, (WPARAM)-1, sel);
+}
+
+static int sg_window_height(HWND h, int fallback)
+{
+    RECT rc;
+
+    if (GetWindowRect(h, &rc) && rc.bottom > rc.top)
+        return rc.bottom - rc.top;
+    return fallback;
 }
 
 static void sg_layout(SftpGui *g)
 {
     RECT rc;
-    int W, H, m = 8, gap = 6, row = 24, midw = 96;
-    int upw = 28, rfw = 52, bmw = 58;  /* "..", Refresh and Bookmark */
-    int pane_w, left_x, right_x, list_y, list_h, status_y, bx, by;
-    int filter_y, namew, total_w, stats_w;
+    int W, H, m = 6, gap = 4, row = 22;
+    int box_pad = 6, box_top = 18;
+    int lblw = 40, bmw = 58;
+    int pane_w, x, content_w;
+    int status_box_y, status_box_h;
+    int remote_y, local_y, top_h, bot_h, avail_h;
+    int inner_x, inner_w;
+    int header_y, filter_y, list_y, list_h, pathw;
+    int stats_y, status_y;
+    int ctrl_h;
+    int namew;
     int i;
 
     GetClientRect(g->hwnd, &rc);
     W = rc.right;
     H = rc.bottom;
 
-    pane_w = (W - 2 * m - midw - 2 * gap) / 2;
+    /*
+     * Below the panel's minimum comfortable layout width, keep laying
+     * the controls out at that width and let the user scroll sideways
+     * with a horizontal scroll bar along the bottom.
+     */
+    content_w = W < SG_LAYOUT_MIN_W ? SG_LAYOUT_MIN_W : W;
+    ShowScrollBar(g->hwnd, SB_HORZ, content_w > W);
+    GetClientRect(g->hwnd, &rc);
+    W = rc.right;
+    H = rc.bottom;
+    content_w = W < SG_LAYOUT_MIN_W ? SG_LAYOUT_MIN_W : W;
+    {
+        int maxpos = content_w > W ? content_w - W : 0;
+        SCROLLINFO si;
+
+        if (g->scroll_x > maxpos)
+            g->scroll_x = maxpos;
+        if (g->scroll_x < 0)
+            g->scroll_x = 0;
+        memset(&si, 0, sizeof(si));
+        si.cbSize = sizeof(si);
+        si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+        si.nMin = 0;
+        si.nMax = content_w > 0 ? content_w - 1 : 0;
+        si.nPage = W > 0 ? W : 1;
+        si.nPos = g->scroll_x;
+        SetScrollInfo(g->hwnd, SB_HORZ, &si, TRUE);
+    }
+
+    pane_w = content_w - 2 * m;
     if (pane_w < 120)
         pane_w = 120;
-    left_x = m;
-    right_x = m + pane_w + gap + midw + gap;
-    total_w = right_x + pane_w - left_x;
+    x = m - g->scroll_x;
 
-    status_y = H - m - row;
-    filter_y = m + row + gap;
-    list_y = filter_y + row + gap;
-    list_h = status_y - gap - list_y;
-    if (list_h < 60)
-        list_h = 60;
+    /* Bottom status area. */
+    status_box_h = 2 * row + 2 + 2 * box_pad;
+    status_box_y = H - m - status_box_h;
 
-    /*
-     * The path boxes are combo boxes: the height given here is the
-     * height of the drop-down list, not of the closed box (Windows
-     * sizes that from the font).
-     */
-    sg_place(g->lcl.label, left_x, m, 46, row);
-    sg_place(g->lcl.path, left_x + 48, m,
-             pane_w - 48 - upw - 2 - rfw - 2 - bmw - 2, row + 220);
-    sg_place(g->lcl.bmark, left_x + pane_w - upw - 2 - rfw - 2 - bmw, m,
-             bmw, row);
-    sg_place(g->lcl.refresh, left_x + pane_w - upw - 2 - rfw, m, rfw, row);
-    sg_place(g->lcl.up, left_x + pane_w - upw, m, upw, row);
-    sg_place(g->lcl.filtlabel, left_x, filter_y, 46, row);
-    sg_place(g->lcl.filtbox, left_x + 48, filter_y, pane_w - 48, row);
-    sg_place(g->lcl.list, left_x, list_y, pane_w, list_h);
+    /* Remote box on top and local box below, sharing the space left. */
+    avail_h = (status_box_y - gap - m) - gap;
+    if (avail_h < 0)
+        avail_h = 0;
+    top_h = avail_h / 2;
+    bot_h = avail_h - top_h;
+    remote_y = m;
+    local_y = remote_y + top_h + gap;
 
-    sg_place(g->rmt.label, right_x, m, 46, row);
-    sg_place(g->rmt.path, right_x + 48, m,
-             pane_w - 48 - upw - 2 - rfw - 2 - bmw - 2, row + 220);
-    sg_place(g->rmt.bmark, right_x + pane_w - upw - 2 - rfw - 2 - bmw, m,
-             bmw, row);
-    sg_place(g->rmt.refresh, right_x + pane_w - upw - 2 - rfw, m, rfw, row);
-    sg_place(g->rmt.up, right_x + pane_w - upw, m, upw, row);
-    sg_place(g->rmt.filtlabel, right_x, filter_y, 46, row);
-    sg_place(g->rmt.filtbox, right_x + 48, filter_y, pane_w - 48, row);
-    sg_place(g->rmt.list, right_x, list_y, pane_w, list_h);
+    /* Remember the framed panes; they are drawn by WM_PAINT below. */
+    SetRect(&g->rmt_box_rect, x, remote_y, x + pane_w, remote_y + top_h);
+    SetRect(&g->lcl_box_rect, x, local_y, x + pane_w, local_y + bot_h);
 
-    bx = m + pane_w + gap;
-    by = list_y + 8;
-    sg_place(g->btn_upload, bx, by, midw, row);
-    by += row + gap;
-    sg_place(g->btn_download, bx, by, midw, row);
-    by += row + gap * 2;
-    sg_place(g->btn_cancel, bx, by, midw, row);
+    pathw = (pane_w - 2 * box_pad) - lblw - 2 - bmw - 2;
 
-    /*
-     * One status line: what is happening on the left, and the file and
-     * byte counts, rate and elapsed time right-aligned beside it.
-     */
-    stats_w = 460;
-    if (stats_w > total_w - 160)
-        stats_w = total_w - 160;
-    if (stats_w < 220)
-        stats_w = 220;
-    sg_place(g->stats, left_x + total_w - stats_w, status_y, stats_w, row);
-    sg_place(g->status, left_x, status_y, total_w - stats_w - gap, row);
+    /* Place both path boxes first and use their real closed height for
+     * the labels, buttons and filter boxes on those rows. */
+    inner_x = x + box_pad;
+    inner_w = pane_w - 2 * box_pad;
+    header_y = remote_y + box_top;
+    sg_place(g->rmt.path, inner_x + lblw + 2, header_y, pathw, row + 160);
+    sg_fit_combo_height(g->rmt.path, row);
+    {
+        int local_header_y = local_y + box_top;
+        int rh1, rh2;
+
+        sg_place(g->lcl.path, inner_x + lblw + 2, local_header_y, pathw,
+                 row + 160);
+        sg_fit_combo_height(g->lcl.path, row);
+        rh1 = sg_window_height(g->rmt.path, row);
+        rh2 = sg_window_height(g->lcl.path, row);
+        ctrl_h = rh1 > rh2 ? rh1 : rh2;
+    }
+
+    /* Remote box contents. */
+    sg_place(g->rmt.label, inner_x, header_y, lblw, ctrl_h);
+    sg_place(g->rmt.bmark, inner_x + inner_w - bmw, header_y, bmw, ctrl_h);
+    filter_y = header_y + ctrl_h + gap;
+    list_y = filter_y + ctrl_h + gap;
+    list_h = remote_y + top_h - box_pad - list_y;
+    sg_place(g->rmt.filtlabel, inner_x, filter_y, lblw, ctrl_h);
+    sg_place(g->rmt.filtbox, inner_x + lblw + 2, filter_y,
+             inner_w - lblw - 2, ctrl_h);
+    sg_place(g->rmt.list, inner_x, list_y, inner_w, list_h);
+
+    /* Local box contents. */
+    header_y = local_y + box_top;
+    sg_place(g->lcl.label, inner_x, header_y, lblw, ctrl_h);
+    sg_place(g->lcl.bmark, inner_x + inner_w - bmw, header_y, bmw, ctrl_h);
+    filter_y = header_y + ctrl_h + gap;
+    list_y = filter_y + ctrl_h + gap;
+    list_h = local_y + bot_h - box_pad - list_y;
+    sg_place(g->lcl.filtlabel, inner_x, filter_y, lblw, ctrl_h);
+    sg_place(g->lcl.filtbox, inner_x + lblw + 2, filter_y,
+             inner_w - lblw - 2, ctrl_h);
+    sg_place(g->lcl.list, inner_x, list_y, inner_w, list_h);
+
+    /* Status and statistics in the bottom area. */
+    inner_x = x + box_pad;
+    inner_w = pane_w - 2 * box_pad;
+    status_y = status_box_y + box_pad;
+    stats_y = status_y + row + 2;
+    sg_place(g->status, inner_x, status_y, inner_w, row);
+    sg_place(g->stats, inner_x, stats_y, inner_w, row);
 
     /*
      * Size, Type and Modified are fixed; Name takes whatever is left.
@@ -5236,6 +5353,7 @@ static void sg_layout(SftpGui *g)
         SendMessageW(lv, LVM_SETCOLUMNWIDTH, 2, MAKELPARAM(88, 0));
         SendMessageW(lv, LVM_SETCOLUMNWIDTH, 3, MAKELPARAM(112, 0));
     }
+    InvalidateRect(g->hwnd, NULL, TRUE);
 }
 
 /* Free everything a SftpGui owns; used on a failed start and at destroy. */
@@ -5308,7 +5426,6 @@ static void sg_free(SftpGui *g, bool channel_still_ours)
     sfree(g->target_path);
     sfree(g->pick);
     sfree(g->ren_name);
-    sfree(g->tab_label);
     sfree(g->inbuf);
     sfree(g->exec_out);
     sfree(g->exec_err);
@@ -5326,9 +5443,7 @@ static SftpGui *sg_create(HWND hwnd, Backend *be, bool scp,
     g->hwnd = hwnd;
     g->scp = scp;
     g->be = be;
-    g->frame = sg_frame;
     g->sftpc = sftp_client_new();
-    g->tab_label = sg_dupw(L"");
     g->lfh = INVALID_HANDLE_VALUE;
     g->pend = SG_P_NONE;
     g->rmt.cwd = dupstr("/");
@@ -5412,6 +5527,11 @@ static LRESULT CALLBACK SgWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)ng);
         return 0;
       }
+
+      case WM_CTLCOLORSTATIC:
+      case WM_CTLCOLORBTN:
+        SetBkColor((HDC)wParam, GetSysColor(COLOR_BTNFACE));
+        return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
 
       case WM_SIZE:
         if (g)
@@ -5531,38 +5651,63 @@ static LRESULT CALLBACK SgWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         }
         return 0;
 
+      case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT pr;
+
+        GetClientRect(hwnd, &pr);
+        FillRect(hdc, &pr, GetSysColorBrush(COLOR_BTNFACE));
+        if (g) {
+            sg_draw_group(hdc, &g->rmt_box_rect, "远端");
+            sg_draw_group(hdc, &g->lcl_box_rect, "本地");
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+      }
+
+      case WM_HSCROLL:
+        if (g && !lParam) {
+            SCROLLINFO si;
+            RECT rc;
+            int W, content_w, maxpos, pos = g->scroll_x;
+
+            memset(&si, 0, sizeof(si));
+            si.cbSize = sizeof(si);
+            si.fMask = SIF_ALL;
+            GetScrollInfo(hwnd, SB_HORZ, &si);
+            GetClientRect(hwnd, &rc);
+            W = rc.right;
+            content_w = W < SG_LAYOUT_MIN_W ? SG_LAYOUT_MIN_W : W;
+            maxpos = content_w > W ? content_w - W : 0;
+
+            switch (LOWORD(wParam)) {
+              case SB_LINELEFT:      pos -= 20; break;
+              case SB_LINERIGHT:     pos += 20; break;
+              case SB_PAGELEFT:      pos -= (int)si.nPage; break;
+              case SB_PAGERIGHT:     pos += (int)si.nPage; break;
+              case SB_THUMBTRACK:
+              case SB_THUMBPOSITION: pos = (int)si.nTrackPos; break;
+              case SB_LEFT:          pos = 0; break;
+              case SB_RIGHT:         pos = maxpos; break;
+              default:               return 0;
+            }
+            if (pos < 0)
+                pos = 0;
+            if (pos > maxpos)
+                pos = maxpos;
+            if (pos != g->scroll_x) {
+                g->scroll_x = pos;
+                sg_layout(g);
+            }
+            return 0;
+        }
+        break;
+
       case WM_COMMAND:
         if (!g)
             break;
         switch (LOWORD(wParam)) {
-          case SG_ID_UPLOAD:
-            sg_do_upload(g);
-            return 0;
-          case SG_ID_DOWNLOAD:
-            sg_do_download(g);
-            return 0;
-          case SG_ID_CANCEL:
-            sg_do_cancel(g);
-            return 0;
-          case SG_ID_L_UP: {
-            char *p = sg_parent_local(g->lcl.cwd);
-            sg_local_goto(g, p);
-            sfree(p);
-            return 0;
-          }
-          case SG_ID_R_UP: {
-            char *p = sg_parent_remote(g->rmt.cwd);
-            sg_remote_goto(g, p);
-            sfree(p);
-            return 0;
-          }
-          case SG_ID_L_REFRESH:
-            sg_local_refresh(g);
-            return 0;
-          case SG_ID_R_REFRESH:
-            sg_remote_refresh(g);
-            return 0;
-
           case SG_ID_L_BMARK:
             sg_bm_toggle(g, true);
             return 0;
@@ -5750,9 +5895,8 @@ static LRESULT CALLBACK SgWndProc(HWND hwnd, UINT msg, WPARAM wParam,
       case WM_DESTROY:
         if (g) {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            /* Take the tab away first, then free the page. */
-            sg_frame_forget(g);
             sg_free(g, true);
+            sg_root_sync();
         }
         return 0;
     }
@@ -5761,521 +5905,433 @@ static LRESULT CALLBACK SgWndProc(HWND hwnd, UINT msg, WPARAM wParam,
 }
 
 /* ----------------------------------------------------------------------
- * The tabbed window.
- *
- * One top-level window holds a page per session, each page being a whole
- * two-pane transfer view in a child window of its own (SgWndProc). The
- * tab strip along the top is drawn here: there are never more than a few
- * tabs, and drawing them directly keeps the window's behaviour - the
- * title following the active tab, labels that follow the session tabs,
- * dragging to reorder - under our control.
+ * The shared main-window panel and its placeholder view.
  */
 
-static int sg_page_count(void)
+static void sg_set_active(Backend *be, bool supported,
+                          const wchar_t *tab_label, const char *sessname)
 {
-    int n = 0;
+    const wchar_t *wl = tab_label ? tab_label : L"";
+    const char *sn = sessname ? sessname : "";
 
+    sg_active_be = be;
+    sg_active_supported = supported;
+    if (!sg_active_label || wcscmp(sg_active_label, wl)) {
+        sfree(sg_active_label);
+        sg_active_label = sg_dupw(wl);
+    }
+    if (!sg_active_sessname || strcmp(sg_active_sessname, sn)) {
+        sfree(sg_active_sessname);
+        sg_active_sessname = dupstr(sn);
+    }
+}
+
+static SftpGui *sg_active_page(void)
+{
+    if (!sg_active_be || !sg_active_supported)
+        return NULL;
+    return sg_by_backend(sg_active_be);
+}
+
+static HWND sg_root_child(const wchar_t *cls, const wchar_t *text,
+                          DWORD style, int id)
+{
+    HWND h = CreateWindowExW(0, cls, text, WS_CHILD | style,
+                             0, 0, 10, 10, sg_root_hwnd,
+                             (HMENU)(INT_PTR)id, GetModuleHandleW(NULL),
+                             NULL);
+
+    if (h)
+        SendMessageW(h, WM_SETFONT,
+                     (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
+    return h;
+}
+
+static void sg_root_create_controls(void)
+{
+    sg_root_msg = sg_root_child(L"STATIC", L"",
+                                SS_CENTER | SS_CENTERIMAGE, SG_ID_ROOT_MSG);
+    sg_root_proto = sg_root_child(L"COMBOBOX", L"",
+                                  CBS_DROPDOWNLIST | WS_TABSTOP |
+                                  CBS_HASSTRINGS | WS_VSCROLL,
+                                  SG_ID_ROOT_PROTO);
+    if (sg_root_proto) {
+        SendMessageW(sg_root_proto, CB_ADDSTRING, 0, (LPARAM)L"SFTP");
+        SendMessageW(sg_root_proto, CB_ADDSTRING, 0, (LPARAM)L"SCP");
+        SendMessageW(sg_root_proto, CB_SETCURSEL, 0, 0);
+    }
+    sg_root_connect = sg_root_child(L"BUTTON", L"连接",
+                                    BS_PUSHBUTTON | WS_TABSTOP,
+                                    SG_ID_ROOT_CONNECT);
+    sg_root_disconnect = sg_root_child(L"BUTTON", L"断开",
+                                       BS_PUSHBUTTON | WS_TABSTOP,
+                                       SG_ID_ROOT_DISCONNECT);
+    sg_root_refresh = sg_root_child(L"BUTTON", L"刷新",
+                                    BS_PUSHBUTTON | WS_TABSTOP,
+                                    SG_ID_ROOT_REFRESH);
+    sg_root_cancel = sg_root_child(L"BUTTON", L"取消传输",
+                                   BS_PUSHBUTTON | WS_TABSTOP,
+                                   SG_ID_ROOT_CANCEL);
+    EnableWindow(sg_root_refresh, FALSE);
+    EnableWindow(sg_root_cancel, FALSE);
+}
+
+static void sg_root_layout(void)
+{
+    RECT rc;
+    int W, H, om = 4, pad = 8, vpad = 4, gap = 6, row = 24;
+    int box_y = om, box_h = row + 2 * vpad;
+    int bar_h = box_y + box_h + gap;
+    int cy = box_y + vpad;
+    int inner_x = om + pad;
+    int inner_w;
+    SftpGui *page;
+
+    if (!sg_root_hwnd || !IsWindow(sg_root_hwnd) || sg_root_destroying)
+        return;
+    GetClientRect(sg_root_hwnd, &rc);
+    W = rc.right;
+    H = rc.bottom;
+    inner_w = W - 2 * om - 2 * pad;
+    if (inner_w < 60)
+        inner_w = 60;
+    page = sg_active_page();
+
+    if (page) {
+        int gap_b = 4;
+        int dw = 52, bw = 52, cw = 76;
+        int bx = inner_x;
+
+        if (dw + bw + cw + 2 * gap_b > inner_w) {
+            int ew = (inner_w - 2 * gap_b) / 3;
+
+            if (ew < 1)
+                ew = 1;
+            dw = bw = cw = ew;
+        }
+
+        if (sg_root_msg)
+            ShowWindow(sg_root_msg, SW_HIDE);
+        if (sg_root_proto)
+            ShowWindow(sg_root_proto, SW_HIDE);
+        if (sg_root_connect)
+            ShowWindow(sg_root_connect, SW_HIDE);
+        if (sg_root_disconnect) {
+            SetWindowPos(sg_root_disconnect, NULL, bx, cy, dw, row,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            ShowWindow(sg_root_disconnect, SW_SHOWNA);
+        }
+        bx += dw + gap_b;
+        if (sg_root_refresh) {
+            SetWindowPos(sg_root_refresh, NULL, bx, cy, bw, row,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            ShowWindow(sg_root_refresh, SW_SHOWNA);
+        }
+        bx += bw + gap_b;
+        if (sg_root_cancel) {
+            SetWindowPos(sg_root_cancel, NULL, bx, cy, cw, row,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            ShowWindow(sg_root_cancel, SW_SHOWNA);
+        }
+        for (SftpGui *g = sg_windows; g; g = g->next) {
+            if (g == page) {
+                int page_h = H > bar_h ? H - bar_h : 0;
+
+                SetWindowPos(g->hwnd, NULL, 0, bar_h, W, page_h,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+                ShowWindow(g->hwnd, SW_SHOWNA);
+            } else {
+                ShowWindow(g->hwnd, SW_HIDE);
+            }
+        }
+        sg_update_transfer_buttons(page);
+        return;
+    }
+
+    if (sg_root_disconnect)
+        ShowWindow(sg_root_disconnect, SW_HIDE);
+    if (sg_root_refresh)
+        ShowWindow(sg_root_refresh, SW_HIDE);
+    if (sg_root_cancel)
+        ShowWindow(sg_root_cancel, SW_HIDE);
     for (SftpGui *g = sg_windows; g; g = g->next)
-        n++;
-    return n;
-}
+        ShowWindow(g->hwnd, SW_HIDE);
 
-static int sg_page_index(SftpGui *page)
-{
-    int i = 0;
+    if (sg_active_supported && sg_active_be) {
+        int btn_w = 72;
+        int combo_w = 140;
+        int btn_h = row;
+        int msg_top;
 
-    for (SftpGui *g = sg_windows; g; g = g->next, i++)
-        if (g == page)
-            return i;
-    return -1;
-}
+        if (combo_w > inner_w - gap - btn_w)
+            combo_w = inner_w - gap - btn_w;
+        if (combo_w < 60)
+            combo_w = 60;
+        if (sg_root_proto) {
+            RECT cr;
 
-/*
- * Where each tab goes. Fills in the rectangles and the pages behind
- * them, up to 'max' of each, and returns the number of tabs that fit.
- */
-static int sg_tabs(SgFrame *f, RECT *rects, SftpGui **pages, int max)
-{
-    HDC hdc = GetDC(f->hwnd);
-    HGDIOBJ oldfont = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
-    int x = 4, n = 0;
-    int top = 4, hgt = f->strip_h - 8;
-
-    for (SftpGui *g = sg_windows; g && n < max; g = g->next) {
-        const wchar_t *label = g->tab_label ? g->tab_label : L"";
-        SIZE sz;
-
-        GetTextExtentPoint32W(hdc, label, (int)wcslen(label), &sz);
-        rects[n].left = x;
-        rects[n].top = top;
-        rects[n].right = x + sz.cx + 2 * SG_TAB_PAD + SG_TAB_CLOSE_W;
-        rects[n].bottom = top + hgt;
-        pages[n] = g;
-        n++;
-        x = rects[n-1].right + SG_TAB_GAP;
-    }
-
-    SelectObject(hdc, oldfont);
-    ReleaseDC(f->hwnd, hdc);
-    return n;
-}
-
-/* The tab under a client-area point; *on_close says the "x" was hit. */
-static SftpGui *sg_tab_at(SgFrame *f, POINT p, bool *on_close)
-{
-    RECT rects[64];
-    SftpGui *pages[64];
-    int n = sg_tabs(f, rects, pages, lenof(rects));
-
-    if (on_close)
-        *on_close = false;
-    for (int i = 0; i < n; i++) {
-        if (PtInRect(&rects[i], p)) {
-            if (on_close)
-                *on_close = (p.x >= rects[i].right - SG_TAB_CLOSE_W);
-            return pages[i];
+            SetWindowPos(sg_root_proto, NULL, inner_x, cy, combo_w,
+                         row + 140, SWP_NOZORDER | SWP_NOACTIVATE);
+            sg_fit_combo_height(sg_root_proto, row);
+            ShowWindow(sg_root_proto, SW_SHOWNA);
+            /* Match the connect button to the combo's real closed
+             * height: a non-owner-drawn drop-down list cannot be made
+             * shorter than its system font allows. */
+            if (GetWindowRect(sg_root_proto, &cr) &&
+                cr.bottom > cr.top)
+                btn_h = cr.bottom - cr.top;
         }
-    }
-    return NULL;
-}
-
-static void sg_frame_update_title(SgFrame *f)
-{
-    if (!f->active) {
-        wchar_t *base = sg_w(i18n_or("SFTP File Transfer"));
-
-        SetWindowTextW(f->hwnd, base);
-        sfree(base);
-        return;
-    }
-
-    /*
-     * "<tab label> - SFTP", with the protocol of the page that is in
-     * front, so the caption says both which session and which mode.
-     */
-    {
-        const wchar_t *label = f->active->tab_label ? f->active->tab_label
-                                                    : L"";
-        wchar_t *mode = sg_w(i18n_or(f->active->scp ? "SCP" : "SFTP"));
-        size_t n = wcslen(label) + wcslen(mode) + 8;
-        wchar_t *title = snewn(n, wchar_t);
-
-        if (*label)
-            _snwprintf(title, n, L"%s - %s", label, mode);
-        else
-            _snwprintf(title, n, L"%s", mode);
-        title[n-1] = L'\0';
-        SetWindowTextW(f->hwnd, title);
-        sfree(title);
-        sfree(mode);
-    }
-}
-
-/*
- * Draw a line through the part of a tab's label that its characters
- * actually occupy, to mark a page whose session has gone. Measured with
- * the same flags as the real DrawTextW call, so the line covers exactly
- * the visible text even where it has been shortened with an ellipsis.
- */
-static void sg_strike_through(HDC hdc, const wchar_t *label,
-                              const RECT *text)
-{
-    RECT calc = *text;
-    HPEN pen, oldpen;
-    int y;
-
-    DrawTextW(hdc, label, -1, &calc,
-              DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_CALCRECT);
-    if (calc.right > text->right)
-        calc.right = text->right;
-    if (calc.right <= text->left)
-        return;                        /* nothing visible to strike out */
-
-    y = (text->top + text->bottom) / 2;
-    pen = CreatePen(PS_SOLID, 1, GetTextColor(hdc));
-    oldpen = SelectObject(hdc, pen);
-    MoveToEx(hdc, text->left, y, NULL);
-    LineTo(hdc, calc.right, y);
-    SelectObject(hdc, oldpen);
-    DeleteObject(pen);
-}
-
-static void sg_frame_layout(SgFrame *f)
-{
-    RECT cr;
-
-    if (!f->hwnd || !f->active)
-        return;
-    GetClientRect(f->hwnd, &cr);
-    MoveWindow(f->active->hwnd, 0, f->strip_h, cr.right,
-               cr.bottom - f->strip_h, TRUE);
-}
-
-static void sg_frame_activate(SftpGui *g)
-{
-    SgFrame *f = g->frame;
-
-    if (!f || f->destroying)
-        return;
-    f->active = g;
-    for (SftpGui *p = sg_windows; p; p = p->next)
-        ShowWindow(p->hwnd, p == g ? SW_SHOW : SW_HIDE);
-    sg_frame_layout(f);
-    sg_frame_update_title(f);
-    InvalidateRect(f->hwnd, NULL, FALSE);
-    SetFocus(g->hwnd);
-}
-
-/* Move a page to another position in the tab order. */
-static void sg_frame_move(SftpGui *page, int to)
-{
-    int from = sg_page_index(page);
-    SftpGui *prev = NULL, *cur;
-
-    if (from < 0 || to < 0 || to >= sg_page_count() || from == to)
-        return;
-
-    for (cur = sg_windows; cur && cur != page; cur = cur->next)
-        prev = cur;
-    if (!cur)
-        return;
-    if (prev)
-        prev->next = page->next;
-    else
-        sg_windows = page->next;
-
-    if (to == 0) {
-        page->next = sg_windows;
-        sg_windows = page;
+        if (sg_root_connect) {
+            SetWindowPos(sg_root_connect, NULL, inner_x + combo_w + gap, cy,
+                         btn_w, btn_h, SWP_NOZORDER | SWP_NOACTIVATE);
+            ShowWindow(sg_root_connect, SW_SHOWNA);
+        }
+        if (sg_root_msg) {
+            sg_set_text(sg_root_msg, "未建立文件传输连接");
+            msg_top = bar_h;
+            SetWindowPos(sg_root_msg, NULL, pad, msg_top,
+                         W - 2 * pad, H - msg_top - pad,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            ShowWindow(sg_root_msg, SW_SHOWNA);
+        }
     } else {
-        SftpGui *p = sg_windows;
-
-        for (int i = 0; i < to - 1 && p->next; i++)
-            p = p->next;
-        page->next = p->next;
-        p->next = page;
-    }
-}
-
-/*
- * A page is about to go away: take its tab out of the strip and hand
- * the window over to the tab next to it, or close it if that was the
- * last one.
- */
-static void sg_frame_forget(SftpGui *g)
-{
-    SgFrame *f = g->frame;
-    SftpGui *next = NULL;
-
-    if (f && !f->destroying && f->active == g) {
-        next = g->next;
-        if (!next)
-            for (SftpGui *p = sg_windows; p && p != g; p = p->next)
-                next = p;              /* the tab just before it */
-    }
-
-    for (SftpGui **pw = &sg_windows; *pw; pw = &(*pw)->next) {
-        if (*pw == g) {
-            *pw = g->next;
-            break;
+        if (sg_root_proto)
+            ShowWindow(sg_root_proto, SW_HIDE);
+        if (sg_root_connect)
+            ShowWindow(sg_root_connect, SW_HIDE);
+        if (sg_root_msg) {
+            sg_set_text(sg_root_msg, "不支持");
+            SetWindowPos(sg_root_msg, NULL, inner_x, cy, inner_w, row,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            ShowWindow(sg_root_msg, SW_SHOWNA);
         }
     }
-    g->next = NULL;
-
-    if (!f || f->destroying)
-        return;
-
-    if (f->active == g) {
-        f->active = NULL;
-        if (next)
-            sg_frame_activate(next);
-        else
-            PostMessage(f->hwnd, WM_CLOSE, 0, 0);   /* that was the last */
-        return;
-    }
-
-    /* Another tab was closed: the strip simply gets shorter. */
-    InvalidateRect(f->hwnd, NULL, FALSE);
 }
 
-static void sg_frame_paint(SgFrame *f)
+static void sg_root_sync(void)
 {
-    PAINTSTRUCT ps;
-    HDC hdc = BeginPaint(f->hwnd, &ps);
-    RECT cr, strip;
-    RECT *rects;
-    SftpGui **pages;
-    int n, max = sg_page_count() + 1;
-    HGDIOBJ oldfont;
-
-    GetClientRect(f->hwnd, &cr);
-    strip = cr;
-    strip.bottom = f->strip_h;
-    FillRect(hdc, &strip, GetSysColorBrush(COLOR_BTNFACE));
-
-    rects = snewn(max, RECT);
-    pages = snewn(max, SftpGui *);
-    n = sg_tabs(f, rects, pages, max);
-
-    oldfont = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
-    SetBkMode(hdc, TRANSPARENT);
-
-    for (int i = 0; i < n; i++) {
-        bool act = (pages[i] == f->active);
-        RECT tr = rects[i], text, close;
-
-        FillRect(hdc, &tr, GetSysColorBrush(
-                     act ? COLOR_HIGHLIGHT : COLOR_BTNFACE));
-        if (!act)
-            FrameRect(hdc, &tr, GetSysColorBrush(COLOR_BTNSHADOW));
-        SetTextColor(hdc, GetSysColor(
-                         act ? COLOR_HIGHLIGHTTEXT :
-                         pages[i]->dead ? COLOR_GRAYTEXT : COLOR_BTNTEXT));
-
-        close = tr;
-        close.left = close.right - SG_TAB_CLOSE_W;
-        DrawTextW(hdc, L"x", -1, &close,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-        text = tr;
-        text.left += SG_TAB_PAD;
-        text.right -= SG_TAB_CLOSE_W;
-        DrawTextW(hdc, pages[i]->tab_label ? pages[i]->tab_label : L"", -1,
-                  &text, DT_LEFT | DT_VCENTER | DT_SINGLELINE |
-                  DT_END_ELLIPSIS);
-
-        /* A session that has gone leaves its tab struck through. */
-        if (pages[i]->dead)
-            sg_strike_through(hdc, pages[i]->tab_label
-                              ? pages[i]->tab_label : L"", &text);
-    }
-
-    SelectObject(hdc, oldfont);
-    sfree(rects);
-    sfree(pages);
-    EndPaint(f->hwnd, &ps);
+    if (sg_root_destroying || !sg_root_hwnd || !IsWindow(sg_root_hwnd))
+        return;
+    sg_root_layout();
+    InvalidateRect(sg_root_hwnd, NULL, TRUE);
 }
 
-static LRESULT CALLBACK SgFrameProc(HWND hwnd, UINT msg, WPARAM wParam,
-                                    LPARAM lParam)
+static LRESULT CALLBACK SgRootProc(HWND hwnd, UINT msg, WPARAM wParam,
+                                   LPARAM lParam)
 {
-    SgFrame *f = (SgFrame *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-
     switch (msg) {
-      case WM_NCCREATE: {
-        CREATESTRUCTW *cs = (CREATESTRUCTW *)lParam;
-        SgFrame *nf = (SgFrame *)cs->lpCreateParams;
-
-        nf->hwnd = hwnd;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)nf);
-        return TRUE;
-      }
-
       case WM_SIZE:
-        if (f) {
-            sg_frame_layout(f);
-            InvalidateRect(hwnd, NULL, FALSE);
-        }
+        if (sg_root_hwnd == hwnd)
+            sg_root_sync();
         return 0;
 
-      case WM_GETMINMAXINFO: {
-        MINMAXINFO *mmi = (MINMAXINFO *)lParam;
+      case WM_CTLCOLORSTATIC:
+      case WM_CTLCOLORBTN:
+        SetBkColor((HDC)wParam, GetSysColor(COLOR_BTNFACE));
+        return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
 
-        /* Wide enough for both panes' four columns plus the buttons. */
-        mmi->ptMinTrackSize.x = 1024;
-        mmi->ptMinTrackSize.y = 420;
+      case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc;
+
+        GetClientRect(hwnd, &rc);
+        FillRect(hdc, &rc, GetSysColorBrush(COLOR_BTNFACE));
+        EndPaint(hwnd, &ps);
         return 0;
       }
 
-      case WM_PAINT:
-        if (f)
-            sg_frame_paint(f);
-        return 0;
+      case WM_COMMAND:
+        if (LOWORD(wParam) == SG_ID_ROOT_CONNECT &&
+            HIWORD(wParam) == BN_CLICKED) {
+            bool scp = false;
 
-      case WM_LBUTTONDOWN:
-        if (f) {
-            POINT p;
-            bool on_close = false;
-            SftpGui *tab;
-
-            p.x = (int)(short)LOWORD(lParam);
-            p.y = (int)(short)HIWORD(lParam);
-            tab = sg_tab_at(f, p, &on_close);
-            if (!tab)
-                return 0;
-            if (on_close) {
-                /* From a posted message, so the strip is not redrawn
-                 * from inside the page's own destruction. */
-                PostMessage(tab->hwnd, WM_CLOSE, 0, 0);
-                return 0;
+            if (sg_root_proto) {
+                LRESULT sel = SendMessageW(sg_root_proto, CB_GETCURSEL, 0, 0);
+                scp = (sel == 1);
             }
-            sg_frame_activate(tab);
-            f->dragging = true;
-            f->drag_moved = false;
-            f->drag_page = tab;
-            f->drag_start = p;
-            SetCapture(hwnd);
-        }
-        return 0;
-
-      case WM_MOUSEMOVE:
-        if (f && f->dragging && f->drag_page) {
-            POINT p;
-            int dx, dy;
-
-            p.x = (int)(short)LOWORD(lParam);
-            p.y = (int)(short)HIWORD(lParam);
-            if (!f->drag_moved) {
-                dx = p.x - f->drag_start.x;
-                dy = p.y - f->drag_start.y;
-                if (dx * dx + dy * dy <
-                    GetSystemMetrics(SM_CXDRAG) * GetSystemMetrics(SM_CXDRAG))
-                    return 0;
-                f->drag_moved = true;
+            if (sg_active_be && sg_active_supported) {
+                sg_connect(sg_frame_parent, sg_active_be, scp,
+                           sg_active_label, sg_active_sessname);
+                sg_root_sync();
             }
-            {
-                SftpGui *over = sg_tab_at(f, p, NULL);
+            return 0;
+        }
+        if (LOWORD(wParam) == SG_ID_ROOT_DISCONNECT &&
+            HIWORD(wParam) == BN_CLICKED) {
+            SftpGui *g = sg_active_page();
 
-                if (over && over != f->drag_page) {
-                    sg_frame_move(f->drag_page, sg_page_index(over));
-                    InvalidateRect(hwnd, NULL, FALSE);
-                }
+            if (g && g->hwnd && IsWindow(g->hwnd))
+                DestroyWindow(g->hwnd);
+            sg_root_sync();
+            return 0;
+        }
+        if (HIWORD(wParam) == BN_CLICKED &&
+            LOWORD(wParam) == SG_ID_ROOT_REFRESH) {
+            SftpGui *g = sg_active_page();
+
+            if (g) {
+                sg_local_refresh(g);
+                sg_remote_refresh(g);
             }
+            return 0;
         }
-        return 0;
+        if (HIWORD(wParam) == BN_CLICKED &&
+            LOWORD(wParam) == SG_ID_ROOT_CANCEL) {
+            SftpGui *g = sg_active_page();
 
-      case WM_LBUTTONUP:
-        if (f && f->dragging) {
-            f->dragging = false;
-            f->drag_page = NULL;
-            ReleaseCapture();
-        }
-        return 0;
-
-      case WM_CAPTURECHANGED:
-        if (f) {
-            f->dragging = false;
-            f->drag_page = NULL;
-        }
-        return 0;
-
-      case WM_CLOSE:
-        DestroyWindow(hwnd);
-        return 0;
-
-      case WM_DESTROY:
-        if (f) {
-            f->destroying = true;
-            if (sg_frame == f)
-                sg_frame = NULL;
-            /* The pages are children, so they follow it down; the
-             * structure itself is freed once they have all gone. */
-        }
-        return 0;
-
-      case WM_NCDESTROY:
-        if (f) {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            sfree(f);
+            if (g)
+                sg_do_cancel(g);
+            return 0;
         }
         break;
+
+      case WM_DESTROY:
+        sg_root_destroying = true;
+        sg_root_hwnd = NULL;
+        sg_root_msg = NULL;
+        sg_root_proto = NULL;
+        sg_root_connect = NULL;
+        sg_root_disconnect = NULL;
+        sg_root_refresh = NULL;
+        sg_root_cancel = NULL;
+        return 0;
     }
 
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-/* The tabbed window, created on demand. */
-static HWND sg_frame_get(void)
+static HWND sg_root_get(HWND parent)
 {
     static bool registered;
     HINSTANCE inst = GetModuleHandleW(NULL);
-    SgFrame *f;
-    HWND hwnd;
 
-    if (sg_frame && sg_frame->hwnd)
-        return sg_frame->hwnd;
+    if (parent)
+        sg_frame_parent = parent;
+    if (sg_root_hwnd && IsWindow(sg_root_hwnd))
+        return sg_root_hwnd;
+    if (!parent)
+        return NULL;
 
     if (!registered) {
         WNDCLASSW wc;
 
         memset(&wc, 0, sizeof(wc));
-        wc.lpfnWndProc = SgFrameProc;
+        wc.lpfnWndProc = SgRootProc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursor(NULL, IDC_ARROW);
         wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-        wc.hIcon = LoadIcon(inst, MAKEINTRESOURCE(IDI_MAINICON));
-        wc.lpszClassName = SG_FRAME_CLASS;
+        wc.lpszClassName = SG_ROOT_CLASS;
         if (!RegisterClassW(&wc))
             return NULL;
         registered = true;
     }
 
-    f = snew(SgFrame);
-    memset(f, 0, sizeof(*f));
-    f->strip_h = SG_TABSTRIP_H;
-
-    /*
-     * Deliberately unowned: an owned window is kept above its owner at
-     * all times and gets no taskbar button of its own.
-     */
-    hwnd = CreateWindowExW(0, SG_FRAME_CLASS, L"",
-                           WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                           CW_USEDEFAULT, CW_USEDEFAULT, 1200, 660,
-                           NULL, NULL, inst, f);
-    if (!hwnd) {
-        sfree(f);
+    sg_root_destroying = false;
+    sg_root_hwnd = CreateWindowExW(WS_EX_CLIENTEDGE, SG_ROOT_CLASS, L"",
+                                   WS_CHILD | WS_CLIPCHILDREN,
+                                   0, 0, 10, 10, parent, NULL, inst, NULL);
+    if (!sg_root_hwnd)
         return NULL;
-    }
-    sg_frame = f;
-
-    /* The title bar and the taskbar show the small icon; the .ico file
-     * carries one, so ask for it at the size Windows wants. */
-    SendMessageW(hwnd, WM_SETICON, ICON_SMALL,
-                 (LPARAM)LoadImageW(inst, MAKEINTRESOURCEW(IDI_MAINICON),
-                                    IMAGE_ICON,
-                                    GetSystemMetrics(SM_CXSMICON),
-                                    GetSystemMetrics(SM_CYSMICON), 0));
-    return hwnd;
+    sg_root_create_controls();
+    return sg_root_hwnd;
 }
 
-/* The session tab labels, kept in step with the session window's. */
-void sftpgui_tab_label_changed(Backend *be, const wchar_t *tab_label)
-{
-    const wchar_t *label = tab_label ? tab_label : L"";
+/* ----------------------------------------------------------------------
+ * Embedded panel entry points.
+ */
 
-    for (SftpGui *g = sg_windows; g; g = g->next) {
-        if (!be || g->be != be)
-            continue;
-        if (g->tab_label && !wcscmp(g->tab_label, label))
-            continue;
-        sfree(g->tab_label);
-        g->tab_label = sg_dupw(label);
-        if (g->frame) {
-            if (g->frame->active == g)
-                sg_frame_update_title(g->frame);
-            InvalidateRect(g->frame->hwnd, NULL, FALSE);
+bool sftpgui_panel_is_visible(void)
+{
+    return sg_panel_visible;
+}
+
+void sftpgui_panel_set_visible(bool visible)
+{
+    sg_panel_visible = visible;
+    if (sg_root_hwnd && IsWindow(sg_root_hwnd)) {
+        if (visible) {
+            ShowWindow(sg_root_hwnd, SW_SHOWNA);
+            sg_root_sync();
+        } else {
+            ShowWindow(sg_root_hwnd, SW_HIDE);
         }
     }
 }
 
-static void sg_open(HWND parent, Backend *be, bool scp,
-                    const wchar_t *tab_label, const char *sessname)
+int sftpgui_panel_width(void)
+{
+    return sg_panel_visible ? sg_panel_w : 0;
+}
+
+void sftpgui_panel_set_width(int width)
+{
+    (void)width;
+    sg_panel_w = SG_PANEL_WIDTH;        /* fixed width */
+}
+
+void sftpgui_frame_layout(HWND parent, Backend *active_be, bool supported,
+                          const wchar_t *tab_label, const char *session_name,
+                          const RECT *rc)
+{
+    if (parent)
+        sg_frame_parent = parent;
+    sg_set_active(active_be, supported, tab_label, session_name);
+
+    if (!sg_panel_visible || !rc || !parent) {
+        if (sg_root_hwnd && IsWindow(sg_root_hwnd))
+            ShowWindow(sg_root_hwnd, SW_HIDE);
+        return;
+    }
+    if (!sg_root_get(parent))
+        return;
+    SetWindowPos(sg_root_hwnd, NULL, rc->left, rc->top,
+                 rc->right - rc->left, rc->bottom - rc->top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(sg_root_hwnd, SW_SHOWNA);
+    sg_root_sync();
+}
+
+void sftpgui_panel_close(Backend *be)
+{
+    SftpGui *g = sg_by_backend(be);
+
+    if (g && g->hwnd && IsWindow(g->hwnd))
+        DestroyWindow(g->hwnd);
+}
+
+void sftpgui_tab_label_changed(Backend *be, const wchar_t *tab_label)
+{
+    (void)be;
+    (void)tab_label;
+}
+
+static void sg_connect(HWND parent, Backend *be, bool scp,
+                       const wchar_t *tab_label, const char *sessname)
 {
     static bool registered;
     HINSTANCE inst = GetModuleHandleW(NULL);
     SftpGui *open, *g;
-    HWND frame, page;
+    HWND page;
 
-    /*
-     * One page per session: asking again brings that session's tab to
-     * the front instead of showing the same connection twice.
-     */
-    open = sg_by_backend(be);
-    if (open && open->frame) {
-        sg_frame_activate(open);
-        ShowWindow(open->frame->hwnd, SW_SHOWNORMAL);
-        SetForegroundWindow(open->frame->hwnd);
+    (void)tab_label;
+
+    sg_panel_visible = true;
+    if (parent)
+        sg_frame_parent = parent;
+    if (!sg_root_get(parent)) {
+        sg_msgbox(parent, "无法创建文件传输区域", MB_ICONERROR | MB_OK);
         return;
+    }
+
+    open = sg_by_backend(be);
+    if (open) {
+        if (open->scp == scp) {
+            sg_root_sync();
+            return;                   /* reuse the existing connection */
+        }
+        if (open->hwnd && IsWindow(open->hwnd))
+            DestroyWindow(open->hwnd);
     }
 
     if (!registered) {
@@ -6292,34 +6348,34 @@ static void sg_open(HWND parent, Backend *be, bool scp,
         registered = true;
     }
 
-    frame = sg_frame_get();
-    if (!frame) {
-        sg_msgbox(parent, "无法创建文件传输窗口", MB_ICONERROR | MB_OK);
-        return;
-    }
-
     sg_startup_error = NULL;
     sg_pending_scp = scp;
     sg_pending_sessname = sessname;
 
-    page = CreateWindowExW(0, SG_CLASSNAME, L"", WS_CHILD | WS_CLIPCHILDREN,
-                           0, 0, 10, 10, frame, NULL, inst, be);
+    page = CreateWindowExW(0, SG_CLASSNAME, L"",
+                           WS_CHILD | WS_CLIPCHILDREN | WS_HSCROLL,
+                           0, 0, 10, 10, sg_root_hwnd, NULL, inst, be);
     if (!page) {
         sg_msgbox(parent,
                   sg_startup_error ? sg_startup_error :
-                  "无法创建文件传输窗口", MB_ICONERROR | MB_OK);
+                  "无法创建文件传输区域", MB_ICONERROR | MB_OK);
+        sg_root_sync();
         return;
     }
 
     g = (SftpGui *)GetWindowLongPtrW(page, GWLP_USERDATA);
     if (!g)
         return;
+    sg_root_sync();
+}
 
-    sfree(g->tab_label);
-    g->tab_label = sg_dupw(tab_label && *tab_label ? tab_label : L"");
-    sg_frame_activate(g);
-    ShowWindow(frame, SW_SHOWNORMAL);
-    SetForegroundWindow(frame);
+static void sg_open(HWND parent, Backend *be, bool scp,
+                    const wchar_t *tab_label, const char *sessname)
+{
+    sg_panel_visible = true;
+    sg_frame_parent = parent;
+    sg_connect(parent, be, scp, tab_label, sessname);
+    sg_root_sync();
 }
 
 void sftp_gui_open(HWND parent, Backend *be, const wchar_t *tab_label,

@@ -55,8 +55,6 @@
 #define IDM_RECONNECT 0x01B0
 #define IDM_DUPCHANNEL 0x01C0
 #define IDM_PREFERENCES 0x01D0
-#define IDM_XFER_SFTP 0x01E0
-#define IDM_XFER_SCP  0x01F0     /* placeholder, not implemented yet */
 #define IDM_SPECIALSEP 0x0200
 #define IDM_SELALL    0x0210
 #define IDM_SPLIT_LR  0x0220     /* split the active pane left/right */
@@ -64,6 +62,7 @@
 #define IDM_SPLIT_OFF 0x0240     /* cancel the split screen */
 #define IDM_BATCHINPUT 0x0250    /* toggle the batch input panel */
 #define IDM_QUICKINPUT 0x0260    /* toggle the quick input panel */
+#define IDM_XFER_PANEL 0x0270    /* toggle the file transfer panel */
 
 /*
  * Ids for the "+" button's right-click menu, which offers the saved
@@ -177,10 +176,11 @@ static wchar_t *tab_name_from_session(const char *sessname);
 static bool tab_switch_key(int vk);
 static bool tab_close_key(int vk, LPARAM lParam);
 static void tab_relayout(void);
+static int frame_side_panel_width(const RECT *fr);
+static int frame_side_left(const RECT *fr);
 static int tab_find(WinGuiSeat *wgs);
 static void frame_set_title(WinGuiSeat *wgs);
 static void frame_build_saved_menu(void);
-static void frame_update_xfer_menu(void);
 static void open_new_session_dialog(void);
 static void open_pending_batch_sessions(void);
 static void close_tab(int idx, bool always_warn);
@@ -229,6 +229,8 @@ struct WinGuiSeatListNode wgslisthead = {
  * different scale.
  */
 #define TAB_H 26            /* height of one row of tabs */
+#define FRAME_MIN_W 640     /* smallest main-window width, at 96 dpi */
+#define FRAME_MIN_H 420     /* smallest main-window height, at 96 dpi */
 #define TAB_MIN_W 120       /* minimum width of a tab */
 #define TAB_PAD_W 34        /* width added to the label text in a tab */
 #define TAB_CLOSE_W 16      /* width of a tab's close box */
@@ -579,10 +581,13 @@ static void close_session(void *vctx)
         wgs->ldisc = NULL;
     }
     if (wgs->backend) {
+        sftpgui_panel_close(wgs->backend);
         backend_free(wgs->backend);
         wgs->backend = NULL;
         term_provide_backend(wgs->term, NULL);
         seat_update_specials_menu(&wgs->seat);
+        if (tab_frame_hwnd && !g_closing_all)
+            tab_relayout();
     }
 
     /*
@@ -1220,6 +1225,9 @@ static void wgs_cleanup(WinGuiSeat *wgs)
     delete_callbacks_for_context(wgs);
     expire_timer_context(wgs);
 
+    if (wgs->backend)
+        sftpgui_panel_close(wgs->backend);
+
     if (wgs->ldisc) {
         ldisc_free(wgs->ldisc);
         wgs->ldisc = NULL;
@@ -1611,12 +1619,13 @@ static wchar_t *batch_caption_wide(void)
 }
 
 /*
- * Lay out the batch input panel for a frame client area `cw' wide and
- * `ch' high, creating its controls if needed, and set g_batch_h to the
+ * Lay out the batch input panel for the right-hand area starting at
+ * `x0' and `cw' wide, whose bottom edge is `ch' from the top of the
+ * frame, creating its controls if needed, and set g_batch_h to the
  * height it takes from the bottom (0 when the panel is hidden). Called
  * from tab_update_layout so the panel follows tab changes and resizes.
  */
-static void batch_panel_layout(int cw, int ch)
+static void batch_panel_layout(int x0, int cw, int ch)
 {
     bool show = gui_prefs_get()->batch_input_show;
     int i, pad, row_h, gap, edit_h, x, y, width, panel_top, panel_h;
@@ -1655,7 +1664,7 @@ static void batch_panel_layout(int cw, int ch)
     oldfont = SelectObject(hdc, tab_label_font());
 
     /* The checkboxes, in tab order, wrapping onto further rows. */
-    x = pad;
+    x = x0 + pad;
     y = pad;
     for (i = 0; i < tab_count; i++) {
         WinGuiSeat *w = tab_list[i];
@@ -1697,8 +1706,8 @@ static void batch_panel_layout(int cw, int ch)
             box_w = cw - 2 * pad;
         if (box_w < 1)
             box_w = 1;
-        if (x > pad && x + box_w > cw - pad) {
-            x = pad;
+        if (x > x0 + pad && x + box_w > x0 + cw - pad) {
+            x = x0 + pad;
             y += row_h;
         }
         chk_x[i] = x;
@@ -1733,11 +1742,12 @@ static void batch_panel_layout(int cw, int ch)
         SetWindowPos(w->batch_check, NULL,
                      chk_x[i], panel_top + chk_y[i], chk_w[i], row_h,
                      SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(w->batch_check, NULL, TRUE);
         ShowWindow(w->batch_check, SW_SHOW);
     }
 
-    g_batch_label_rect.left = pad;
-    g_batch_label_rect.right = pad + capw;
+    g_batch_label_rect.left = x0 + pad;
+    g_batch_label_rect.right = x0 + pad + capw;
     g_batch_label_rect.top = panel_top + y;
     g_batch_label_rect.bottom = panel_top + y + edit_h;
 
@@ -1745,8 +1755,9 @@ static void batch_panel_layout(int cw, int ch)
         width = cw - (pad + capw + gap) - pad;
         if (width < 1)
             width = 1;
-        SetWindowPos(g_batch_edit, NULL, pad + capw + gap, panel_top + y,
+        SetWindowPos(g_batch_edit, NULL, x0 + pad + capw + gap, panel_top + y,
                      width, edit_h, SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(g_batch_edit, NULL, TRUE);
         ShowWindow(g_batch_edit, SW_SHOW);
     }
 
@@ -2144,6 +2155,7 @@ static int quick_place_buttons(HDC hdc, int x0, int limit,
         SetWindowPos(g_quick_btn[i], NULL, x, y, w, btn_h,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         ShowWindow(g_quick_btn[i], SW_SHOW);
+        InvalidateRect(g_quick_btn[i], NULL, TRUE);
         x += w + gap;
         shown++;
         sfree(wname);
@@ -2157,7 +2169,7 @@ static int quick_place_buttons(HDC hdc, int x0, int limit,
     return shown;
 }
 
-static void quick_panel_layout(int cw, int ch)
+static void quick_panel_layout(int x0, int cw, int ch)
 {
     bool show = gui_prefs_get()->quick_input_show;
     bool need_combo;
@@ -2198,8 +2210,8 @@ static void quick_panel_layout(int cw, int ch)
     capw = sz.cx + tab_scale(4);
     sfree(caption);
 
-    g_quick_label_rect.left = pad;
-    g_quick_label_rect.right = pad + capw;
+    g_quick_label_rect.left = x0 + pad;
+    g_quick_label_rect.right = x0 + pad + capw;
     g_quick_label_rect.top = y;
     g_quick_label_rect.bottom = y + btn_h;
 
@@ -2219,14 +2231,15 @@ static void quick_panel_layout(int cw, int ch)
         if (sz.cx + tab_scale(22) > edit_w)
             edit_w = sz.cx + tab_scale(22);
 
-        SetWindowPos(g_quick_edit_btn, NULL, cw - pad - edit_w, y,
+        SetWindowPos(g_quick_edit_btn, NULL, x0 + cw - pad - edit_w, y,
                      edit_w, btn_h, SWP_NOZORDER | SWP_NOACTIVATE);
         ShowWindow(g_quick_edit_btn, SW_SHOW);
+        InvalidateRect(g_quick_edit_btn, NULL, TRUE);
     }
 
     /* The items take everything between the caption and the button. */
-    x = pad + capw + gap;
-    limit = cw - pad - edit_w - gap;
+    x = x0 + pad + capw + gap;
+    limit = x0 + cw - pad - edit_w - gap;
     shown = quick_place_buttons(hdc, x, limit, y, btn_h, gap);
 
     /*
@@ -2248,10 +2261,11 @@ static void quick_panel_layout(int cw, int ch)
 
         if (g_quick_combo) {
             SetWindowPos(g_quick_combo, NULL,
-                         cw - pad - edit_w - gap - combo_w, y,
+                         x0 + cw - pad - edit_w - gap - combo_w, y,
                          combo_w, btn_h + tab_scale(140),
                          SWP_NOZORDER | SWP_NOACTIVATE);
             ShowWindow(g_quick_combo, SW_SHOW);
+            InvalidateRect(g_quick_combo, NULL, TRUE);
         }
     } else if (g_quick_combo) {
         ShowWindow(g_quick_combo, SW_HIDE);
@@ -2630,7 +2644,7 @@ static void open_quick_input_dialog(void)
 static void tab_update_layout(void)
 {
     int row_h, pad, minw, gap, plus_w;
-    int cw, ch, max_rows, x, y, row;
+    int left, cw, ch, max_rows, x, y, row;
     bool full = false;
     HDC hdc;
     HFONT oldfont;
@@ -2640,8 +2654,11 @@ static void tab_update_layout(void)
         return;
 
     GetClientRect(tab_frame_hwnd, &fr);
-    cw = fr.right - fr.left;
     ch = fr.bottom - fr.top;
+    left = fr.left + frame_side_left(&fr);
+    cw = fr.right - left;
+    if (cw < 1)
+        cw = 1;
 
     row_h = tab_row_height();
     pad = tab_scale(TAB_PAD_W);
@@ -2665,7 +2682,7 @@ static void tab_update_layout(void)
     hdc = GetDC(tab_frame_hwnd);
     oldfont = SelectObject(hdc, tab_label_font());
 
-    x = gap;
+    x = left + gap;
     y = gap;
     row = 0;
 
@@ -2687,8 +2704,8 @@ static void tab_update_layout(void)
             tw = 1;
 
         /* Wrap onto the next row if this tab won't fit on the current one */
-        if (x > gap && x + tw > cw - gap) {
-            x = gap;
+        if (x > left + gap && x + tw > left + cw - gap) {
+            x = left + gap;
             y += row_h;
             row++;
         }
@@ -2711,8 +2728,8 @@ static void tab_update_layout(void)
 
     /* The "+" that opens another session goes after the last tab */
     if (!full) {
-        if (x > gap && x + plus_w > cw - gap) {
-            x = gap;
+        if (x > left + gap && x + plus_w > left + cw - gap) {
+            x = left + gap;
             y += row_h;
             row++;
         }
@@ -2741,12 +2758,17 @@ static void tab_update_layout(void)
     ReleaseDC(tab_frame_hwnd, hdc);
 
     /*
-     * The quick input row sits at the very bottom, and the batch input
-     * panel directly above it: both take their height from the bottom of
-     * the client area, and the terminals get what is left.
+     * The file transfer panel, when shown, is a full-height partition on
+     * the left of the main window; the tab strip, terminal area, batch
+     * input panel and quick input panel share the rest of the window to
+     * its right.
+     *
+     * The quick input row sits at the very bottom of that area, and the
+     * batch input panel directly above it: both take their height from
+     * the bottom, and the terminals get what is left.
      */
-    quick_panel_layout(cw, ch);
-    batch_panel_layout(cw, ch - g_quick_h);
+    quick_panel_layout(left, cw, ch);
+    batch_panel_layout(left, cw, ch - g_quick_h);
 }
 
 static void frame_set_title(WinGuiSeat *wgs)
@@ -3222,6 +3244,38 @@ static int pane_scrollbar_width(WinGuiSeat *wgs)
 }
 
 /*
+ * The width of the main-window file transfer partition, in pixels, or 0
+ * while that partition is hidden. Clamped so that a narrow window always
+ * keeps room for the session panel on its right.
+ */
+static int frame_side_panel_width(const RECT *fr)
+{
+    int w, maxw;
+
+    if (!tab_frame_hwnd || !fr)
+        return 0;
+    w = sftpgui_panel_width();
+    if (w <= 0)
+        return 0;
+    maxw = (fr->right - fr->left) - 160;
+    if (maxw < 0)
+        maxw = 0;
+    if (w > maxw)
+        w = maxw;
+    return w;
+}
+
+/*
+ * Where the right-hand main-window partitions (tab terminal panel,
+ * batch input panel and quick input panel) begin: the width of the
+ * file transfer panel, or 0 when hidden.
+ */
+static int frame_side_left(const RECT *fr)
+{
+    return frame_side_panel_width(fr);
+}
+
+/*
  * The bottom edge the terminals may use: the frame's client area less the
  * input panels along the bottom - the quick input row, and the batch
  * input panel directly above it.
@@ -3245,14 +3299,16 @@ static int frame_terms_bottom(const RECT *fr)
 static bool frame_pane_rect(WinGuiSeat *wgs, RECT *rc)
 {
     RECT fr;
-    int sh;
+    int sh, left;
 
     if (!tab_frame_hwnd || !wgs)
         return false;
 
     GetClientRect(tab_frame_hwnd, &fr);
     sh = tab_strip_height();
-    if (fr.right - fr.left <= 0 || frame_terms_bottom(&fr) - sh <= 0)
+    left = frame_side_left(&fr);
+    if (fr.right - fr.left <= 0 || frame_terms_bottom(&fr) - sh <= 0 ||
+        fr.right - fr.left <= left)
         return false;
 
     if (split_view_active()) {
@@ -3265,7 +3321,7 @@ static bool frame_pane_rect(WinGuiSeat *wgs, RECT *rc)
          * terminal windows' own sizing code, which can run before the
          * next tab_relayout has refreshed them.
          */
-        area.left = 0;
+        area.left = left;
         area.top = sh;
         area.right = fr.right;
         area.bottom = frame_terms_bottom(&fr);
@@ -3282,7 +3338,7 @@ static bool frame_pane_rect(WinGuiSeat *wgs, RECT *rc)
         return false;
     }
 
-    rc->left = 0;
+    rc->left = left;
     rc->top = sh;
     rc->right = fr.right;
     rc->bottom = frame_terms_bottom(&fr);
@@ -3392,14 +3448,16 @@ static void tab_place_scrollbar(WinGuiSeat *w, bool on_screen)
 static bool split_pane_slot(WinGuiSeat *wgs, RECT *rc)
 {
     RECT fr;
-    int sh;
+    int sh, left;
 
     if (!split_view_active() || !tab_frame_hwnd || !wgs)
         return false;
 
     GetClientRect(tab_frame_hwnd, &fr);
     sh = tab_strip_height();
-    if (fr.right - fr.left <= 0 || frame_terms_bottom(&fr) - sh <= 0)
+    left = frame_side_left(&fr);
+    if (fr.right - fr.left <= 0 || frame_terms_bottom(&fr) - sh <= 0 ||
+        fr.right - fr.left <= left)
         return false;
 
     {
@@ -3407,7 +3465,7 @@ static bool split_pane_slot(WinGuiSeat *wgs, RECT *rc)
         struct split_pane *root = split_root_current();
         struct split_pane *pane;
 
-        area.left = 0;
+        area.left = left;
         area.top = sh;
         area.right = fr.right;
         area.bottom = frame_terms_bottom(&fr);
@@ -3468,7 +3526,7 @@ static WinGuiSeat *split_pane_at_screen(POINT pt)
     if (fr.right - fr.left <= 0 || frame_terms_bottom(&fr) - sh <= 0)
         return NULL;
 
-    area.left = 0;
+    area.left = frame_side_left(&fr);
     area.top = sh;
     area.right = fr.right;
     area.bottom = fr.bottom - g_batch_h;
@@ -3807,7 +3865,6 @@ static void frame_pane_focused(WinGuiSeat *wgs)
 
     tab_active = idx;
     frame_set_title(wgs);
-    frame_update_xfer_menu();
     InvalidateRect(tab_frame_hwnd, NULL, true);
 }
 
@@ -3840,6 +3897,49 @@ static void tab_relayout(void)
     /* Not enough room left even for one row of terminal: don't shrink it */
     if (ch - sh - g_quick_h - g_batch_h <= 0)
         return;
+
+    /*
+     * Place the main-window file transfer partition on the left, and
+     * tell it which session the active tab is so that it can show that
+     * session's page, chooser or unsupported placeholder. The terminals
+     * and the other main-window partitions were narrowed by
+     * frame_side_left to leave its width free, so nothing overlaps.
+     */
+    {
+        Backend *active_be = NULL;
+        bool supported = false;
+        const wchar_t *label = NULL;
+        const char *sessname = NULL;
+        wchar_t labelbuf[1024];
+        int panel_w = frame_side_panel_width(&fr);
+
+        if (tab_active >= 0 && tab_active < tab_count && tab_list &&
+            tab_list[tab_active]) {
+            WinGuiSeat *aw = tab_list[tab_active];
+
+            tab_label(tab_active, labelbuf, lenof(labelbuf));
+            label = labelbuf;
+            sessname = aw->sessname;
+            if (aw->backend && aw->backend->vt->protocol == PROT_SSH) {
+                active_be = aw->backend;
+                supported = true;
+            }
+        }
+
+        if (panel_w > 0) {
+            RECT pr;
+
+            pr.left = 0;
+            pr.top = 0;
+            pr.right = panel_w;
+            pr.bottom = fr.bottom;
+            sftpgui_frame_layout(tab_frame_hwnd, active_be, supported,
+                                 label, sessname, &pr);
+        } else {
+            sftpgui_frame_layout(tab_frame_hwnd, active_be, supported,
+                                 label, sessname, NULL);
+        }
+    }
 
     /*
      * The split view is on show while the active session has a pane of
@@ -3935,7 +4035,6 @@ static void tab_activate(int idx)
     frame_set_title(w);
     tab_relayout();
     SetFocus(w->term_hwnd);
-    frame_update_xfer_menu();
 }
 
 /*
@@ -4868,6 +4967,31 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
       case WM_CREATE:
         break;
 
+      case WM_CTLCOLORSTATIC:
+      case WM_CTLCOLORBTN:
+        /*
+         * Give the tab strip's checkboxes and static labels a solid
+         * panel-coloured background, so moving them during a layout
+         * change repaints their whole rectangle and never leaves old
+         * text showing through.
+         */
+        SetBkColor((HDC)wParam, GetSysColor(COLOR_BTNFACE));
+        return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
+
+      case WM_GETMINMAXINFO: {
+        /*
+         * Keep the main window large enough to hold a usable terminal
+         * and the optional panels: a reasonable minimum width and
+         * height, scaled to the frame's monitor DPI.
+         */
+        MINMAXINFO *mmi = (MINMAXINFO *)lParam;
+        int dpi = tab_dpi();
+
+        mmi->ptMinTrackSize.x = MulDiv(FRAME_MIN_W, dpi, 96);
+        mmi->ptMinTrackSize.y = MulDiv(FRAME_MIN_H, dpi, 96);
+        return 0;
+      }
+
       case WM_NCHITTEST: {
         /*
          * Make the empty part of the tab strip act like the window
@@ -5049,11 +5173,18 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
          */
         FillRect(hdc, &fr, GetSysColorBrush(COLOR_BTNFACE));
 
+        /*
+         * The input panels are partitions of the right-hand area only:
+         * the file transfer panel and its splitter take the full height
+         * on the left of the main window.
+         */
+        int main_left = frame_side_left(&fr);
+
         /* Separator above the batch input panel, when it is shown. */
         if (g_batch_h > 0) {
             RECT sep;
 
-            sep.left = 0;
+            sep.left = main_left;
             sep.top = fr.bottom - g_quick_h - g_batch_h;
             sep.right = fr.right;
             sep.bottom = sep.top + 1;
@@ -5064,7 +5195,7 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         if (g_quick_h > 0) {
             RECT sep;
 
-            sep.left = 0;
+            sep.left = main_left;
             sep.top = fr.bottom - g_quick_h;
             sep.right = fr.right;
             sep.bottom = sep.top + 1;
@@ -5475,6 +5606,17 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
             CheckMenuItem((HMENU)wParam, IDM_QUICKINPUT, MF_BYCOMMAND |
                           (gui_prefs_get()->quick_input_show ?
                            MF_CHECKED : MF_UNCHECKED));
+            /*
+             * The file transfer partition is shared by every session;
+             * this menu item toggles whether that main-window partition
+             * is on show, like the two input panels.
+             */
+            EnableMenuItem((HMENU)wParam, IDM_XFER_PANEL,
+                           MF_BYCOMMAND | MF_ENABLED);
+            CheckMenuItem((HMENU)wParam, IDM_XFER_PANEL,
+                          MF_BYCOMMAND |
+                          (sftpgui_panel_is_visible() ?
+                           MF_CHECKED : MF_UNCHECKED));
         } else if ((HMENU)wParam == frame_tab_menu) {
             /*
              * Reconnect makes sense only for a session whose
@@ -5516,8 +5658,6 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
              */
             EnableMenuItem((HMENU)wParam, IDM_SPLIT_OFF, MF_BYCOMMAND |
                            (split_view_active() ? MF_ENABLED : MF_GRAYED));
-            /* File transfer reuses the active session's SSH connection. */
-            frame_update_xfer_menu();
         }
         break;
 
@@ -5790,36 +5930,18 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
             }
             return 0;
         }
-        if ((wParam & ~0xF) == IDM_XFER_SFTP) {
+        if ((wParam & ~0xF) == IDM_XFER_PANEL) {
             /*
-             * Open the two-pane SFTP window on the active session's own
-             * SSH connection: it adds an extra channel to it rather
-             * than dialling again, so no new login is needed. It is
-             * captioned with this tab's label, so that the window can be
-             * told apart from the session's own in the taskbar.
+             * Toggle the shared file transfer partition. Hiding it
+             * keeps every session's transfer connection alive; showing
+             * it again just re-displays the active session's page. The
+             * choice is remembered in the preferences file.
              */
-            if (tab_active >= 0 && tab_list[tab_active]->backend &&
-                tab_list[tab_active]->backend->vt->protocol == PROT_SSH) {
-                wchar_t label[1024];
+            bool show = !sftpgui_panel_is_visible();
 
-                tab_label(tab_active, label, lenof(label));
-                sftp_gui_open(tab_frame_hwnd, tab_list[tab_active]->backend,
-                              label, tab_list[tab_active]->sessname);
-            }
-            return 0;
-        }
-        if ((wParam & ~0xF) == IDM_XFER_SCP) {
-            /* SCP shares the same two-pane window, but drives it with
-             * the classic SCP protocol and shell commands instead of
-             * the SFTP subsystem. */
-            if (tab_active >= 0 && tab_list[tab_active]->backend &&
-                tab_list[tab_active]->backend->vt->protocol == PROT_SSH) {
-                wchar_t label[1024];
-
-                tab_label(tab_active, label, lenof(label));
-                scp_gui_open(tab_frame_hwnd, tab_list[tab_active]->backend,
-                             label, tab_list[tab_active]->sessname);
-            }
+            gui_prefs_set_file_transfer_show(show);
+            sftpgui_panel_set_visible(show);
+            tab_relayout();
             return 0;
         }
         if (wParam >= IDM_SAVED_MIN && wParam < IDM_SAVED_MAX) {
@@ -6018,23 +6140,6 @@ static int message_box_i18n(HWND hwnd, const char *text, const char *caption,
     return r;
 }
 
-/*
- * Grey out the file-transfer submenu unless the active session is a
- * live SSH connection, since the SFTP window borrows that connection
- * rather than dialling a new one.
- */
-static void frame_update_xfer_menu(void)
-{
-    bool live_ssh = (tab_active >= 0 && tab_list[tab_active]->backend &&
-                     tab_list[tab_active]->backend->vt->protocol == PROT_SSH);
-    DWORD flags = live_ssh ? MF_ENABLED : MF_GRAYED;
-
-    if (!frame_tab_menu)
-        return;
-    EnableMenuItem(frame_tab_menu, IDM_XFER_SFTP, MF_BYCOMMAND | flags);
-    EnableMenuItem(frame_tab_menu, IDM_XFER_SCP, MF_BYCOMMAND | flags);
-}
-
 static void frame_build_menu(void)
 {
     HMENU sm = GetSystemMenu(tab_frame_hwnd, false);
@@ -6076,9 +6181,11 @@ static void frame_build_menu(void)
      * on show, and the choice is remembered in the preferences file.
      */
     menu_add(sm, MF_ENABLED | MF_CHECKED, IDM_BATCHINPUT,
-             "Show &Batch Input");
+             "Show &Batch Input Panel");
     menu_add(sm, MF_ENABLED | MF_CHECKED, IDM_QUICKINPUT,
-             "Show &Quick Input");
+             "Show &Quick Input Panel");
+    menu_add(sm, MF_ENABLED | MF_CHECKED, IDM_XFER_PANEL,
+             "Show File &Transfer Panel");
     AppendMenu(sm, MF_SEPARATOR, 0, 0);
     menu_add(sm, MF_ENABLED, IDM_PREFERENCES, "&Preferences...");
     AppendMenu(sm, MF_SEPARATOR, 0, 0);
@@ -6105,14 +6212,6 @@ static void frame_build_menu(void)
      * of the panes of the split screen currently on show. */
     menu_add(frame_tab_menu, MF_GRAYED, IDM_SPLIT_OFF,
              "Cancel &Split Screen");
-    /*
-     * File transfer sits in the menu itself rather than in a submenu,
-     * and is enabled on demand in WM_INITMENUPOPUP, because both
-     * entries need a live SSH connection to borrow.
-     */
-    AppendMenu(frame_tab_menu, MF_SEPARATOR, 0, 0);
-    menu_add(frame_tab_menu, MF_GRAYED, IDM_XFER_SFTP, "SFTP Transfer...");
-    menu_add(frame_tab_menu, MF_GRAYED, IDM_XFER_SCP, "SCP Transfer...");
     AppendMenu(frame_tab_menu, MF_SEPARATOR, 0, 0);
     menu_add(frame_tab_menu, MF_ENABLED, IDM_COPY, "&Copy");
     menu_add(frame_tab_menu, MF_ENABLED, IDM_SELALL, "Select All Text");
@@ -6123,6 +6222,9 @@ static void frame_build_menu(void)
     menu_add(frame_tab_menu, MF_ENABLED, IDM_RESET, "Rese&t Terminal");
 
     frame_build_saved_menu();
+
+    /* Restore the remembered visibility of the file transfer panel. */
+    sftpgui_panel_set_visible(gui_prefs_get()->file_transfer_show);
 }
 
 /*

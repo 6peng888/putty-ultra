@@ -1418,6 +1418,9 @@ static void gui_prefs_set_line(struct gui_prefs *prefs,
     else if (namelen == strlen("quick_input_show") &&
              !memcmp(line, "quick_input_show", namelen))
         prefs->quick_input_show = value;
+    else if (namelen == strlen("file_transfer_show") &&
+             !memcmp(line, "file_transfer_show", namelen))
+        prefs->file_transfer_show = value;
 }
 
 void gui_prefs_load(struct gui_prefs *prefs)
@@ -1431,6 +1434,7 @@ void gui_prefs_load(struct gui_prefs *prefs)
     prefs->batch_input_show = false;
     prefs->batch_input_send_ctrl_enter = true;
     prefs->quick_input_show = false;
+    prefs->file_transfer_show = false;
 
     sb = read_arrangement_file(GUI_PREFS_FILE);
     if (!sb) {
@@ -1507,6 +1511,8 @@ void gui_prefs_save(const struct gui_prefs *prefs)
     put_fmt(sb, "batch_input_send_ctrl_enter=%d\r\n",
             prefs->batch_input_send_ctrl_enter ? 1 : 0);
     put_fmt(sb, "quick_input_show=%d\r\n", prefs->quick_input_show ? 1 : 0);
+    put_fmt(sb, "file_transfer_show=%d\r\n",
+            prefs->file_transfer_show ? 1 : 0);
     write_arrangement_file(GUI_PREFS_FILE, sb);
     strbuf_free(sb);
 

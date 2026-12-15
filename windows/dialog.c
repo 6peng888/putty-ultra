@@ -1141,6 +1141,15 @@ void gui_prefs_set_quick_input_show(bool show)
     gui_prefs_save(&prefs);
 }
 
+void gui_prefs_set_file_transfer_show(bool show)
+{
+    gui_prefs_init();
+    if (prefs.file_transfer_show == show)
+        return;
+    prefs.file_transfer_show = show;
+    gui_prefs_save(&prefs);
+}
+
 struct hostkey_dialog_ctx {
     SeatDialogText *text;
     bool has_title;
