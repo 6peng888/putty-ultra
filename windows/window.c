@@ -3194,14 +3194,31 @@ static bool pane_scrollbar_shown(WinGuiSeat *wgs)
  * Width of the column reserved on the right of a session for its
  * scrollbar, which is 0 when the session has no scrollbar and so its
  * terminal keeps the whole width of the pane.
+ *
+ * The width has to be the one the scrollbar is actually drawn at: a
+ * standalone SCROLLBAR control takes its arrows and thumb from the visual
+ * style for the DPI of the monitor it is on. GetSystemMetrics() answers
+ * for the system DPI instead, so on a monitor set to another scale the
+ * column came out narrower than the control's own arrows, which then did
+ * not fit and left just a thin vertical thumb - the column looked like a
+ * line with no arrows at either end. Ask for the metric at the frame's
+ * own DPI, and fall back to the 17 pixels of a 96-dpi scrollbar when the
+ * call is not available.
  */
 static int pane_scrollbar_width(WinGuiSeat *wgs)
 {
-    int w = GetSystemMetrics(SM_CXVSCROLL);
+    int dpi, w;
 
     if (!pane_scrollbar_shown(wgs))
         return 0;
-    return w > 0 ? w : tab_scale(17);
+
+    dpi = tab_dpi();
+    if (p_GetSystemMetricsForDpi) {
+        w = p_GetSystemMetricsForDpi(SM_CXVSCROLL, (UINT)dpi);
+        if (w > 0)
+            return w;
+    }
+    return MulDiv(17, dpi, 96);
 }
 
 /*
