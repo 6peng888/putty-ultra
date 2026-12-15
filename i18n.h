@@ -51,6 +51,27 @@ void platform_i18n_load(void);
  * is untranslated; the result must be freed with sfree().
  */
 wchar_t *i18n_lookup_w(const char *english);
+
+/*
+ * Take keyboard shortcuts out of a menu label, in place: the '&' that
+ * would underline the next letter is dropped, and so is the "(&X)" form
+ * that translations put after a word ("Copy(&C)" -> "Copy"). A doubled
+ * "&&" still stands for one literal ampersand, as menus conventionally
+ * allow.
+ *
+ * Every menu this application pops up is meant to advertise no shortcuts
+ * at all, so labels are passed through here however they happen to be
+ * written: a new item cannot bring a shortcut back by accident.
+ */
+void i18n_label_strip_mnemonics(wchar_t *text);
+
+/*
+ * The translation of `english' (or the English text itself, if there is
+ * no translation) as a wide string ready to be used as the label of a
+ * menu item, with any keyboard shortcut taken out as above. The result
+ * must be freed with sfree().
+ */
+wchar_t *i18n_menu_label_w(const char *english);
 #endif
 
 #endif /* PUTTY_I18N_H */

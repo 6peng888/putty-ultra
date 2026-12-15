@@ -3583,15 +3583,20 @@ static void treebox_rename_item(struct dlgparam *dp, dlgcontrol *ctrl,
 #define TREEMENU_CMD_OPEN 1
 #define TREEMENU_CMD_RENAME 2
 
+/*
+ * Add an item to the tree's context menu. The label goes through
+ * i18n_menu_label_w(), which also takes any keyboard shortcut out of it:
+ * the menus this application pops up never advertise one.
+ */
 static void treemenu_add(HMENU menu, UINT id, const char *text)
 {
-    wchar_t *wtext = i18n_lookup_w(text);
-    if (wtext) {
-        AppendMenuW(menu, MF_ENABLED, id, wtext);
-        sfree(wtext);
-    } else {
-        AppendMenu(menu, MF_ENABLED, id, text);
-    }
+    wchar_t *wtext = i18n_menu_label_w(text);
+
+    if (!wtext)
+        return;
+
+    AppendMenuW(menu, MF_ENABLED, id, wtext);
+    sfree(wtext);
 }
 
 /*

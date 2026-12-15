@@ -175,6 +175,48 @@ wchar_t *i18n_lookup_w(const char *english)
     return dup_mb_to_wc(CP_UTF8, translated);
 }
 
+void i18n_label_strip_mnemonics(wchar_t *text)
+{
+    wchar_t *p = text, *q = text;
+
+    while (*p) {
+        /* "(&X)" is a mnemonic group, in half-width or full-width
+         * parentheses. */
+        if (p[0] == L'(' && p[1] == L'&' && p[2] && p[3] == L')') {
+            p += 4;
+            continue;
+        }
+        if (p[0] == L'\xff08' && p[1] == L'&' && p[2] && p[3] == L'\xff09') {
+            p += 4;
+            continue;
+        }
+        if (*p == L'&') {
+            if (p[1] == L'&') {
+                *q++ = L'&';
+                p += 2;
+            } else {
+                p++;                  /* drop the marker, keep the letter */
+            }
+            continue;
+        }
+        *q++ = *p++;
+    }
+    *q = L'\0';
+}
+
+wchar_t *i18n_menu_label_w(const char *english)
+{
+    wchar_t *label = i18n_lookup_w(english);
+
+    if (!label)
+        label = dup_mb_to_wc(DEFAULT_CODEPAGE, english);
+    if (!label)
+        return NULL;
+
+    i18n_label_strip_mnemonics(label);
+    return label;
+}
+
 void platform_i18n_load(void)
 {
     wchar_t path[MAX_PATH];

@@ -187,6 +187,7 @@ static void frame_build_menu(void);
 static void menu_add(HMENU menu, UINT flags, UINT_PTR id, const char *text);
 static void menu_insert(HMENU menu, UINT pos, UINT flags, UINT_PTR id,
                         const char *text);
+static void frame_strip_system_menu_mnemonics(HMENU menu);
 static int message_box_i18n(HWND hwnd, const char *text, const char *caption,
                             UINT type);
 static WinGuiSeat *frame_current_seat(void);
@@ -4529,6 +4530,14 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
             frame_build_saved_menu();
         else if ((HMENU)wParam == GetSystemMenu(hwnd, false)) {
             /*
+             * Windows' own items in this menu (Restore, Move, Size,
+             * Close, ...) are localized and carry a mnemonic of their
+             * own, and Windows rewrites them whenever the menu is shown,
+             * so take the mnemonics off here, each time, just before the
+             * menu appears.
+             */
+            frame_strip_system_menu_mnemonics((HMENU)wParam);
+            /*
              * A split needs another session to put in the new pane, so
              * these are greyed out while there is none: the last tab of
              * all, or every other tab already showing in a pane.
@@ -4930,26 +4939,92 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
  * added as a wide string, because the table is UTF-8 and the
  * narrow-character menu API cannot display it.
  */
+
+/*
+ * Add a menu item. The label is the translation (or the English text),
+ * with any keyboard shortcut taken out of it by i18n_menu_label_w():
+ * every menu this application pops up - the title bar's system menu, the
+ * tab strip's context menu, the "+" button's menu, and the terminal's own
+ * context menus - advertises no shortcuts at all, so a new entry cannot
+ * bring one back by accident.
+ */
 static void menu_add(HMENU menu, UINT flags, UINT_PTR id, const char *text)
 {
-    wchar_t *wtext = i18n_lookup_w(text);
-    if (wtext) {
-        AppendMenuW(menu, flags, id, wtext);
-        sfree(wtext);
-    } else {
-        AppendMenu(menu, flags, id, text);
-    }
+    wchar_t *wtext = i18n_menu_label_w(text);
+
+    if (!wtext)
+        return;
+
+    AppendMenuW(menu, flags, id, wtext);
+    sfree(wtext);
 }
 
 static void menu_insert(HMENU menu, UINT pos, UINT flags, UINT_PTR id,
                         const char *text)
 {
-    wchar_t *wtext = i18n_lookup_w(text);
-    if (wtext) {
-        InsertMenuW(menu, pos, flags, id, wtext);
-        sfree(wtext);
-    } else {
-        InsertMenu(menu, pos, flags, id, text);
+    wchar_t *wtext = i18n_menu_label_w(text);
+
+    if (!wtext)
+        return;
+
+    InsertMenuW(menu, pos, flags, id, wtext);
+    sfree(wtext);
+}
+
+/*
+ * Windows puts its own items in the system menu - Restore, Move, Size,
+ * Minimize, Maximize, Close - localized and each with a mnemonic, and it
+ * rewrites them whenever the menu is shown. Take those mnemonics off as
+ * well, so the title bar's menu shows no shortcuts either. The one thing
+ * kept is the accelerator hint Windows displays after an item's text (the
+ * "Alt+F4" beside Close), which lives after a tab.
+ *
+ * An item's state (greyed out while the window cannot be moved, say) is
+ * carried over, and its command id is left untouched.
+ */
+static void frame_strip_system_menu_mnemonics(HMENU sm)
+{
+    wchar_t text[256], before[256], hint[256];
+    int n = GetMenuItemCount(sm);
+
+    for (int i = 0; i < n; i++) {
+        UINT id = GetMenuItemID(sm, i);
+        wchar_t *tab;
+        UINT state;
+        int len;
+
+        /* Popups and separators carry no command id of their own. */
+        if (id == (UINT)-1)
+            continue;
+
+        len = GetMenuStringW(sm, i, text, lenof(text) - 1, MF_BYPOSITION);
+        if (len <= 0)
+            continue;
+        if (len > (int)lenof(text) - 1)
+            len = (int)lenof(text) - 1;
+        text[len] = L'\0';
+
+        /* Whatever follows a tab is the accelerator hint: keep it. */
+        hint[0] = L'\0';
+        tab = wcschr(text, L'\t');
+        if (tab) {
+            wcsncpy(hint, tab, lenof(hint) - 1);
+            hint[lenof(hint) - 1] = L'\0';
+            *tab = L'\0';
+        }
+
+        wcsncpy(before, text, lenof(before) - 1);
+        before[lenof(before) - 1] = L'\0';
+        i18n_label_strip_mnemonics(text);
+        if (!wcscmp(before, text))
+            continue;                 /* nothing to take off this one */
+
+        if (*hint && wcslen(text) + wcslen(hint) < lenof(text) - 1)
+            wcscat(text, hint);
+
+        state = GetMenuState(sm, i, MF_BYPOSITION) &
+            (MF_GRAYED | MF_DISABLED | MF_CHECKED | MF_HILITE | MF_DEFAULT);
+        ModifyMenuW(sm, i, MF_BYPOSITION | MF_STRING | state, id, text);
     }
 }
 

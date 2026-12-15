@@ -9,34 +9,36 @@
 # 格式：英文原文=译文
 #   * 以 # 开头的行是注释，空行忽略；
 #   * 英文原文必须与程序中的字符串完全一致（包括 & 加速键标记和末尾的冒号）；
+#   * 译文不必写 (&X) 之类的加速键标记：所有右键菜单在显示时都会把助记符
+#     去掉（只有对话框里的控件还保留，例如“分类(&G)：”）；
 #   * 两侧的空格会被去掉；
 #   * 支持 \n \r \t \\ 转义；
 #   * 想修改某个用语，改右侧内容后重启程序即可，无需重新编译；
 #   * 增加其它语言只需复制本文件为 putty-i18n-<语言>.txt 再翻译。
 
 # ===== 标题栏 / 右键菜单 =====
-Ne&w Session...=新建会话(&W)...
-Reco&nnect Session=重新连接会话(&N)
+Ne&w Session...=新建会话...
+Reco&nnect Session=重新连接会话
 Duplicate Session=复制会话
-Sa&ved Sessions=已保存会话(&V)
+Sa&ved Sessions=已保存会话
 Duplicate channel=复用连接通道
-&Copy=复制(&C)
-&Paste=粘贴(&P)
-Chan&ge Settings...=修改设置(&G)...
-&Event Log=事件日志(&E)
-C&lear Scrollback=清除回滚缓冲区(&L)
-Rese&t Terminal=重置终端(&T)
-&Full Screen=全屏(&F)
-Split &Left/Right...=左右分屏(&L)...
-Split &Top/Bottom...=上下分屏(&T)...
-Cancel &Split Screen=取消分屏(&S)
-&Preferences...=首选项(&P)...
-&Help=帮助(&H)
-&About PuTTY=关于 PuTTY(&A)
-&About PuTTYtel=关于 PuTTYtel(&A)
-C&opy All to Clipboard=全部复制到剪贴板(&O)
+&Copy=复制
+&Paste=粘贴
+Chan&ge Settings...=修改设置...
+&Event Log=事件日志
+C&lear Scrollback=清除回滚缓冲区
+Rese&t Terminal=重置终端
+&Full Screen=全屏
+Split &Left/Right...=左右分屏...
+Split &Top/Bottom...=上下分屏...
+Cancel &Split Screen=取消分屏
+&Preferences...=首选项...
+&Help=帮助
+&About PuTTY=关于 PuTTY
+&About PuTTYtel=关于 PuTTYtel
+C&opy All to Clipboard=全部复制到剪贴板
 Select All Text=选择全部文本
-&Restart Session=重新启动会话(&R)
+&Restart Session=重新启动会话
 SFTP Transfer...=SFTP 传输...
 SCP Transfer...=SCP 传输...
 
@@ -45,7 +47,7 @@ Preferences=首选项
 PuTTY Preferences=PuTTY 首选项
 Ctrl+1 .. Ctrl+9 switch to the tab with that number=Ctrl+1 .. Ctrl+9 切换到对应编号的标签页
 Ctrl+Shift+W closes the active tab=Ctrl+Shift+W 关闭当前标签页
-Show &Batch Input=显示批量输入(&B)
+Show &Batch Input=显示批量输入
 Send batch input with Ctrl+Enter (otherwise with Enter)=用 Ctrl+Enter 发送批量输入（否则用 Enter 发送）
 
 # ===== 批量输入区域 =====
@@ -166,9 +168,9 @@ Never=从不
 Only on clean exit=仅在正常退出时
 
 # ===== 已保存会话树的右键菜单 =====
-&Open=打开(&O)
-&Batch Open=批量打开(&B)
-&Rename=重命名(&R)
+&Open=打开
+&Batch Open=批量打开
+&Rename=重命名
 
 # ===== 会话 / 日志面板 =====
 Logging=日志
