@@ -49,6 +49,7 @@ Show &Batch Input Panel=显示批量输入面板
 Show &Quick Input Panel=显示快捷输入面板
 Show File &Transfer Panel=显示文件传输面板
 Send batch input with Ctrl+Enter (otherwise with Enter)=用 Ctrl+Enter 发送批量输入（否则用 Enter 发送）
+Open the main window by default instead of the configuration box=默认打开主窗口（不显示配置窗口）
 
 # ===== 批量输入区域 =====
 Batch input:=批量输入：

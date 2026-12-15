@@ -676,6 +676,7 @@ struct gui_prefs {
     bool batch_input_send_ctrl_enter; /* Ctrl+Enter sends batch input, else Enter */
     bool quick_input_show;    /* show the quick input panel below that one */
     bool file_transfer_show;  /* show the left-hand file transfer panel */
+    bool open_main_window;    /* show the main window instead of the config box */
 };
 
 /* Read the stored preferences; called once, before the first menu. */
@@ -939,6 +940,11 @@ extern const struct BackendVtable conpty_backend;
 
 /* Functions that parametrise window.c between PuTTY and pterm */
 void gui_term_process_cmdline(Conf *conf, char *cmdline);
+
+/* Set when startup should show the main window with no session rather
+ * than the configuration box (the "open main window by default"
+ * preference). */
+extern bool gui_start_main_window_only;
 /* Returns NULL if the configuration names a protocol no backend provides. */
 const struct BackendVtable *backend_vt_from_conf(Conf *conf);
 const wchar_t *get_app_user_model_id(void);

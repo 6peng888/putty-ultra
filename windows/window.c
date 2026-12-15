@@ -198,6 +198,7 @@ static HWND frame_create(int width, int height);
 static void frame_pane_focused(WinGuiSeat *wgs);
 static void save_frame_placement(void);
 static void wgs_cleanup(WinGuiSeat *wgs);
+static void quick_panel_update_enabled(void);
 
 static struct sesslist sesslist;       /* for saved-session menu */
 
@@ -668,6 +669,7 @@ char *terminal_window_class_a(void)
 }
 
 HINSTANCE hinst;
+bool gui_start_main_window_only = false;
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
 {
@@ -812,6 +814,30 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
                           win_strerror(GetLastError()));
         frame_build_menu();
     }
+
+        /*
+         * If the "open the main window by default" preference is on and
+         * the command line did not ask for a session, show the frame
+         * straight away with an empty tab strip; its "+" button opens
+         * sessions.
+         */
+        if (gui_start_main_window_only) {
+            /*
+             * The message loop uses these dispatch pointers, which are
+             * normally set up alongside the first terminal window.
+             */
+            unicode_window = true;
+            sw_PeekMessage = PeekMessageW;
+            sw_DispatchMessage = DispatchMessageW;
+            sw_DefWindowProc = DefWindowProcW;
+            wgs_cleanup(wgs);
+            if (g_frame_start_maximised &&
+                (show == SW_SHOWNORMAL || show == SW_SHOWDEFAULT))
+                show = SW_SHOWMAXIMIZED;
+            ShowWindow(tab_frame_hwnd, show);
+            SetForegroundWindow(tab_frame_hwnd);
+            goto main_loop;
+        }
 
         /*
          * Deliberately without WS_VSCROLL: the session's scrollbar is a
@@ -1105,6 +1131,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
      */
     open_pending_batch_sessions();
 
+  main_loop:
     while (1) {
         int n;
         DWORD timeout;
@@ -1174,6 +1201,15 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
                     TranslateMessage(&msg);
                 sw_DispatchMessage(&msg);
             }
+
+            /*
+             * The quick input items may only be used while the keyboard
+             * focus is in a session terminal or the batch input box (or
+             * on the quick input controls themselves, so a click can
+             * complete). Recheck after every message, since focus can
+             * move between child windows at any time.
+             */
+            quick_panel_update_enabled();
 
             /*
              * WM_NETEVENT messages seem to jump ahead of others in
@@ -1612,6 +1648,24 @@ static void batch_panel_create_edit(void)
     }
 }
 
+/* How many tabs are ticked to receive the batch input. */
+static int batch_selected_count(void)
+{
+    int n = 0;
+
+    for (int i = 0; i < tab_count; i++)
+        if (tab_list[i] && tab_list[i]->batch_input_target)
+            n++;
+    return n;
+}
+
+/* Gray out the batch input box when no session is selected for it. */
+static void batch_panel_update_enabled(void)
+{
+    if (g_batch_edit && IsWindow(g_batch_edit))
+        EnableWindow(g_batch_edit, batch_selected_count() > 0);
+}
+
 /* The caption shown to the left of the text box, as a wide string. */
 static wchar_t *batch_caption_wide(void)
 {
@@ -1761,6 +1815,8 @@ static void batch_panel_layout(int x0, int cw, int ch)
         ShowWindow(g_batch_edit, SW_SHOW);
     }
 
+    batch_panel_update_enabled();
+
     SelectObject(hdc, oldfont);
     ReleaseDC(tab_frame_hwnd, hdc);
 }
@@ -1829,6 +1885,7 @@ static int g_quick_shown = 0;         /* how many are on show at the moment */
 static HWND g_quick_combo = NULL;
 static bool g_quick_combo_shown = false;  /* is the drop-down up just now? */
 static RECT g_quick_label_rect;       /* where the caption goes */
+static int g_quick_items_enabled = -1; /* -1 until first applied */
 
 /* Read the stored items. Called on first use, and when the editor opens. */
 static void quick_inputs_load(void)
@@ -2007,6 +2064,53 @@ static void quick_input_apply(const char *text)
     SetFocus(w->term_hwnd);
 }
 
+/* Is the keyboard focus somewhere quick input may send text to? */
+static bool quick_panel_focus_ok(void)
+{
+    HWND f = GetFocus();
+
+    if (!f)
+        return false;
+    if (g_batch_edit && f == g_batch_edit)
+        return true;
+    for (int i = 0; i < tab_count; i++)
+        if (tab_list[i] && tab_list[i]->term_hwnd == f)
+            return true;
+    /*
+     * Clicking one of the quick input controls moves the focus to it
+     * before the click finishes, so keep them active while focus is on
+     * them; picking an item hands the focus back afterwards.
+     */
+    if (g_quick_combo &&
+        (f == g_quick_combo || IsChild(g_quick_combo, f)))
+        return true;
+    for (int i = 0; i < g_quick_btn_count; i++)
+        if (g_quick_btn[i] && f == g_quick_btn[i])
+            return true;
+    return false;
+}
+
+/*
+ * Enable the quick input item buttons and drop-down only while the
+ * keyboard focus is in a session terminal or the batch input box.
+ * The "Edit..." button is deliberately left alone.
+ */
+static void quick_panel_update_enabled(void)
+{
+    bool ok = quick_panel_focus_ok();
+    int want = ok ? 1 : 0;
+
+    if (g_quick_items_enabled == want)
+        return;
+    g_quick_items_enabled = want;
+
+    for (int i = 0; i < g_quick_btn_count; i++)
+        if (g_quick_btn[i] && IsWindow(g_quick_btn[i]))
+            EnableWindow(g_quick_btn[i], ok);
+    if (g_quick_combo && IsWindow(g_quick_combo))
+        EnableWindow(g_quick_combo, ok);
+}
+
 /* Make the panel's fixed controls, once. */
 static void quick_panel_create(void)
 {
@@ -2038,6 +2142,7 @@ static void quick_panel_create(void)
         if (g_quick_combo)
             SendMessageW(g_quick_combo, WM_SETFONT,
                          (WPARAM)tab_label_font(), FALSE);
+        g_quick_items_enabled = -1;
     }
 }
 
@@ -2058,6 +2163,7 @@ static HWND quick_item_button(int n)
                              (WPARAM)tab_label_font(), FALSE);
         }
         g_quick_btn_count = n + 1;
+        g_quick_items_enabled = -1;
     }
     return g_quick_btn[n];
 }
@@ -2286,6 +2392,7 @@ static void quick_panel_layout(int x0, int cw, int ch)
     g_quick_combo_shown = need_combo;
     g_quick_shown = shown;
     g_quick_dirty = false;
+    quick_panel_update_enabled();
 }
 
 /* Paint the quick input row's caption (the controls paint themselves). */
@@ -2853,6 +2960,22 @@ static int tab_find(WinGuiSeat *wgs)
         if (tab_list[i] == wgs)
             return i;
     return -1;
+}
+
+/*
+ * Caption of the tab holding `wgs', converted to `codepage', or an
+ * empty string if the session is not in the tab strip. Disconnect
+ * message boxes use it to name the tab they concern.
+ */
+static char *tab_caption_mb(WinGuiSeat *wgs, int codepage)
+{
+    int idx = tab_find(wgs);
+    wchar_t label[1024];
+
+    if (idx < 0)
+        return dupstr("");
+    tab_label(idx, label, lenof(label));
+    return dup_wc_to_mb(codepage, label, "?");
 }
 
 /*
@@ -5674,6 +5797,7 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
             if (w && w->batch_check == ctl) {
                 w->batch_input_target =
                     SendMessageW(ctl, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                batch_panel_update_enabled();
                 return 0;
             }
         }
@@ -6804,10 +6928,21 @@ static void wintw_set_raw_mouse_mode_pointer(TermWin *tw, bool activate)
 static void win_seat_connection_fatal(Seat *seat, const char *msg)
 {
     WinGuiSeat *wgs = container_of(seat, WinGuiSeat, seat);
-    char *title = dupprintf("%s Fatal Error", appname);
+    char *label = tab_caption_mb(wgs, DEFAULT_CODEPAGE);
+    char *title, *body;
+
+    if (*label) {
+        title = dupprintf("%s Fatal Error - %s", appname, label);
+        body = dupprintf("%s\n%s", label, msg);
+    } else {
+        title = dupprintf("%s Fatal Error", appname);
+        body = dupstr(msg);
+    }
     show_mouseptr(wgs, true);
-    MessageBox(wgs->term_hwnd, msg, title, MB_ICONERROR | MB_OK);
+    MessageBox(wgs->term_hwnd, body, title, MB_ICONERROR | MB_OK);
+    sfree(body);
     sfree(title);
+    sfree(label);
 
     if (conf_get_int(wgs->conf, CONF_close_on_exit) == FORCE_ON)
         DestroyWindow(wgs->term_hwnd);  /* close this tab, not the whole app */
@@ -7773,10 +7908,24 @@ static void exit_callback(void *vctx)
              * by a fatal error, so an error box will be coming our way and
              * we should not generate this informational one. */
             if (exitcode != INT_MAX) {
+                char *label = tab_caption_mb(wgs, CP_UTF8);
+                const char *base =
+                    i18n_or("Connection closed by remote host");
+                char *text, *caption;
+
+                if (*label) {
+                    text = dupprintf("%s\n%s", label, base);
+                    caption = dupprintf("%s - %s", appname, label);
+                } else {
+                    text = dupstr(base);
+                    caption = dupstr(appname);
+                }
                 show_mouseptr(wgs, true);
-                message_box_i18n(wgs->term_hwnd,
-                                 "Connection closed by remote host",
-                                 appname, MB_OK | MB_ICONINFORMATION);
+                message_box_i18n(wgs->term_hwnd, text, caption,
+                                 MB_OK | MB_ICONINFORMATION);
+                sfree(caption);
+                sfree(text);
+                sfree(label);
             }
         }
     }

@@ -1079,6 +1079,9 @@ static INT_PTR CALLBACK PrefsProc(HWND hwnd, UINT msg,
         dlg_set_text_i18n(hwnd, IDC_PREF_BATCH_CTRLENTER,
                           "Send batch input with Ctrl+Enter (otherwise "
                           "with Enter)");
+        dlg_set_text_i18n(hwnd, IDC_PREF_OPENMAIN,
+                          "Open the main window by default instead of the "
+                          "configuration box");
         CheckDlgButton(hwnd, IDC_PREF_CTRLDIGIT,
                        prefs.ctrl_digit_switch ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(hwnd, IDC_PREF_CTRLSHIFTW,
@@ -1086,6 +1089,8 @@ static INT_PTR CALLBACK PrefsProc(HWND hwnd, UINT msg,
         CheckDlgButton(hwnd, IDC_PREF_BATCH_CTRLENTER,
                        prefs.batch_input_send_ctrl_enter ?
                        BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(hwnd, IDC_PREF_OPENMAIN,
+                       prefs.open_main_window ? BST_CHECKED : BST_UNCHECKED);
         return 1;
 
       case WM_COMMAND:
@@ -1098,6 +1103,8 @@ static INT_PTR CALLBACK PrefsProc(HWND hwnd, UINT msg,
             prefs.batch_input_send_ctrl_enter =
                 (IsDlgButtonChecked(hwnd, IDC_PREF_BATCH_CTRLENTER) ==
                  BST_CHECKED);
+            prefs.open_main_window =
+                (IsDlgButtonChecked(hwnd, IDC_PREF_OPENMAIN) == BST_CHECKED);
             gui_prefs_save(&prefs);
             EndDialog(hwnd, 1);
             return 0;
