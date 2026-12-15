@@ -117,6 +117,17 @@ void write_expanded_folders(strbuf *data);
 strbuf *read_sftp_bookmarks(const char *session);
 void write_sftp_bookmarks(const char *session, strbuf *entries);
 
+/*
+ * The quick input items: predefined snippets offered by the title bar's
+ * "Show Quick Input" panel, in the order the panel uses them. Each item is
+ * stored as two NUL-terminated strings, one after another: its name, and
+ * the text it sends. read returns them all (or NULL if nothing has been
+ * stored yet); write replaces the whole set. The caller owns the buffer it
+ * gets back.
+ */
+strbuf *read_quick_inputs(void);
+void write_quick_inputs(strbuf *data);
+
 /* ----------------------------------------------------------------------
  * Functions to access PuTTY's host key database.
  */

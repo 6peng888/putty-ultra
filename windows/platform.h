@@ -674,6 +674,7 @@ struct gui_prefs {
     bool ctrl_shift_w_close;  /* Ctrl+Shift+W closes the active tab */
     bool batch_input_show;    /* show the batch input panel at the bottom */
     bool batch_input_send_ctrl_enter; /* Ctrl+Enter sends batch input, else Enter */
+    bool quick_input_show;    /* show the quick input panel below that one */
 };
 
 /* Read the stored preferences; called once, before the first menu. */
@@ -691,6 +692,12 @@ void modal_preferences_box(HWND hwnd);
  * choice is remembered.
  */
 void gui_prefs_set_batch_input_show(bool show);
+
+/*
+ * The same for the quick input panel (the title bar menu's "Show Quick
+ * Input" item).
+ */
+void gui_prefs_set_quick_input_show(bool show);
 
 void gui_prefs_load(struct gui_prefs *prefs);   /* missing file => defaults */
 void gui_prefs_save(const struct gui_prefs *prefs);

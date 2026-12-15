@@ -18,6 +18,7 @@
 #define IDD_CA_CONFIG    117
 #define IDD_PREFS        118
 #define IDD_SPLITBOX     119
+#define IDD_QUICKBOX     120
 
 #define IDN_LIST        1001
 #define IDN_COPY        1002
@@ -53,6 +54,17 @@
 
 #define IDC_SPLIT_LABEL      1010
 #define IDC_SPLIT_LIST       1011
+
+/* The quick input item editor. */
+#define IDC_QUICK_LIST       1020
+#define IDC_QUICK_HINT       1021
+#define IDC_QUICK_NAME_LABEL 1023
+#define IDC_QUICK_NAME       1024
+#define IDC_QUICK_TEXT_LABEL 1025
+#define IDC_QUICK_TEXT       1026
+#define IDC_QUICK_NEW        1027
+#define IDC_QUICK_SAVE       1028
+#define IDC_QUICK_DEL        1029
 
 #define ID_CUSTOM_CHMFILE 2000
 #define TYPE_CUSTOM_CHMFILE 2000

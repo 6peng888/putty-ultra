@@ -1132,6 +1132,15 @@ void gui_prefs_set_batch_input_show(bool show)
     gui_prefs_save(&prefs);
 }
 
+void gui_prefs_set_quick_input_show(bool show)
+{
+    gui_prefs_init();
+    if (prefs.quick_input_show == show)
+        return;
+    prefs.quick_input_show = show;
+    gui_prefs_save(&prefs);
+}
+
 struct hostkey_dialog_ctx {
     SeatDialogText *text;
     bool has_title;

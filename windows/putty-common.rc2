@@ -120,4 +120,27 @@ BEGIN
     PUSHBUTTON "Cancel", IDCANCEL, 192, 128, 48, 14
 END
 
+/*
+ * The box that edits the quick input items: the list of what is defined
+ * (in the order the panel will use, rearranged by dragging), the name and
+ * text of the item selected in it, and the buttons that add, change and
+ * remove items.
+ */
+IDD_QUICKBOX DIALOG DISCARDABLE 0, 0, 262, 146
+STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Quick Input Items"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LISTBOX IDC_QUICK_LIST, 8, 8, 92, 100, LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Drag to reorder.", IDC_QUICK_HINT, 8, 112, 92, 9
+    LTEXT "Name:", IDC_QUICK_NAME_LABEL, 108, 8, 60, 9
+    EDITTEXT IDC_QUICK_NAME, 108, 18, 146, 12, ES_AUTOHSCROLL
+    LTEXT "Text:", IDC_QUICK_TEXT_LABEL, 108, 34, 60, 9
+    EDITTEXT IDC_QUICK_TEXT, 108, 44, 146, 54, ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | ES_WANTRETURN
+    PUSHBUTTON "New", IDC_QUICK_NEW, 108, 102, 44, 14
+    PUSHBUTTON "Save", IDC_QUICK_SAVE, 156, 102, 44, 14
+    PUSHBUTTON "Delete", IDC_QUICK_DEL, 204, 102, 50, 14
+    PUSHBUTTON "Close", IDCANCEL, 204, 122, 50, 14
+END
+
 #include "version.rc2"

@@ -1415,6 +1415,9 @@ static void gui_prefs_set_line(struct gui_prefs *prefs,
     else if (namelen == strlen("batch_input_send_ctrl_enter") &&
              !memcmp(line, "batch_input_send_ctrl_enter", namelen))
         prefs->batch_input_send_ctrl_enter = value;
+    else if (namelen == strlen("quick_input_show") &&
+             !memcmp(line, "quick_input_show", namelen))
+        prefs->quick_input_show = value;
 }
 
 void gui_prefs_load(struct gui_prefs *prefs)
@@ -1427,6 +1430,7 @@ void gui_prefs_load(struct gui_prefs *prefs)
     prefs->ctrl_shift_w_close = true;
     prefs->batch_input_show = false;
     prefs->batch_input_send_ctrl_enter = true;
+    prefs->quick_input_show = false;
 
     sb = read_arrangement_file(GUI_PREFS_FILE);
     if (!sb) {
@@ -1502,6 +1506,7 @@ void gui_prefs_save(const struct gui_prefs *prefs)
     put_fmt(sb, "batch_input_show=%d\r\n", prefs->batch_input_show ? 1 : 0);
     put_fmt(sb, "batch_input_send_ctrl_enter=%d\r\n",
             prefs->batch_input_send_ctrl_enter ? 1 : 0);
+    put_fmt(sb, "quick_input_show=%d\r\n", prefs->quick_input_show ? 1 : 0);
     write_arrangement_file(GUI_PREFS_FILE, sb);
     strbuf_free(sb);
 
@@ -1524,6 +1529,18 @@ void gui_prefs_save(const struct gui_prefs *prefs)
  * ====================================================================== */
 
 #define SFTP_BOOKMARKS    "PuTTY\\.sftp-bookmarks"
+
+/*
+ * ======================================================================
+ * The quick input items (the title bar's "Show Quick Input" panel).
+ *
+ * The file is a sequence of NUL-terminated strings, two per item: the
+ * item's name, and the text it sends. The order is the order the panel
+ * uses. It is written whole, so a change in one window replaces the whole
+ * set.
+ * ====================================================================== */
+
+#define QUICK_INPUTS      "PuTTY\\.quick-input"
 
 /* Visit every record of the bookmarks file. */
 typedef void (*bookmark_record_fn)(void *ctx, const char *rec, size_t len);
@@ -1636,6 +1653,16 @@ void write_sftp_bookmarks(const char *session, strbuf *entries)
 
     write_arrangement_file(SFTP_BOOKMARKS, out);
     strbuf_free(out);
+}
+
+strbuf *read_quick_inputs(void)
+{
+    return read_arrangement_file(QUICK_INPUTS);
+}
+
+void write_quick_inputs(strbuf *data)
+{
+    write_arrangement_file(QUICK_INPUTS, data);
 }
 
 /*
