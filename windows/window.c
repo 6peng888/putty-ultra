@@ -1690,6 +1690,7 @@ static void batch_panel_layout(int x0, int cw, int ch)
     wchar_t *caption;
     SIZE sz;
     int capw;
+    TEXTMETRICW tm;
 
     if (!tab_frame_hwnd)
         return;
@@ -1710,13 +1711,18 @@ static void batch_panel_layout(int x0, int cw, int ch)
 
     batch_panel_create_edit();
 
-    pad = tab_scale(4);
-    row_h = tab_scale(18);
-    gap = tab_scale(4);
-    edit_h = tab_scale(36);
-
     hdc = GetDC(tab_frame_hwnd);
     oldfont = SelectObject(hdc, tab_label_font());
+    GetTextMetricsW(hdc, &tm);
+
+    pad = tab_scale(4);
+    gap = tab_scale(4);
+    row_h = tab_scale(18);
+    if (row_h < tm.tmHeight + tab_scale(4))
+        row_h = tm.tmHeight + tab_scale(4);
+    edit_h = tab_scale(36);
+    if (edit_h < row_h + tab_scale(8))
+        edit_h = row_h + tab_scale(8);
 
     /* The checkboxes, in tab order, wrapping onto further rows. */
     x = x0 + pad;
@@ -1778,7 +1784,7 @@ static void batch_panel_layout(int x0, int cw, int ch)
         GetTextExtentPoint32W(hdc, caption, (int)wcslen(caption), &sz);
     else
         sz.cx = 0;
-    capw = sz.cx + tab_scale(4);
+    capw = sz.cx + tab_scale(6);
     sfree(caption);
 
     panel_h = y + edit_h + pad;
@@ -1838,7 +1844,7 @@ static void batch_panel_paint(HDC hdc)
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, GetSysColor(COLOR_BTNTEXT));
     DrawTextW(hdc, caption, -1, &g_batch_label_rect,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     SelectObject(hdc, oldf);
     sfree(caption);
 }
@@ -2285,6 +2291,7 @@ static void quick_panel_layout(int x0, int cw, int ch)
     SIZE sz;
     HDC hdc;
     HFONT oldfont;
+    TEXTMETRICW tm;
 
     if (!tab_frame_hwnd)
         return;
@@ -2299,14 +2306,18 @@ static void quick_panel_layout(int x0, int cw, int ch)
     quick_panel_create();
 
     pad = tab_scale(4);
-    btn_h = tab_scale(20);
     gap = tab_scale(4);
-
-    g_quick_h = btn_h + 2 * pad;
-    y = ch - g_quick_h + pad;
 
     hdc = GetDC(tab_frame_hwnd);
     oldfont = SelectObject(hdc, tab_label_font());
+    GetTextMetricsW(hdc, &tm);
+
+    btn_h = tab_scale(20);
+    if (btn_h < tm.tmHeight + tab_scale(6))
+        btn_h = tm.tmHeight + tab_scale(6);
+
+    g_quick_h = btn_h + 2 * pad;
+    y = ch - g_quick_h + pad;
 
     /* Leftmost: the caption for the row. */
     caption = quick_caption_wide();
@@ -2314,7 +2325,7 @@ static void quick_panel_layout(int x0, int cw, int ch)
         GetTextExtentPoint32W(hdc, caption, (int)wcslen(caption), &sz);
     else
         sz.cx = 0;
-    capw = sz.cx + tab_scale(4);
+    capw = sz.cx + tab_scale(6);
     sfree(caption);
 
     g_quick_label_rect.left = x0 + pad;
@@ -2412,7 +2423,7 @@ static void quick_panel_paint(HDC hdc)
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, GetSysColor(COLOR_BTNTEXT));
     DrawTextW(hdc, caption, -1, &g_quick_label_rect,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     SelectObject(hdc, oldf);
     sfree(caption);
 }
@@ -2578,11 +2589,27 @@ static void tunnel_place(int id, int x, int y, int w, int h)
                      SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+static int tunnel_text_width(HDC hdc, const char *english)
+{
+    wchar_t *w = tunnel_text_w(english);
+    SIZE sz;
+
+    sz.cx = sz.cy = 0;
+    if (w) {
+        GetTextExtentPoint32W(hdc, w, (int)wcslen(w), &sz);
+        sfree(w);
+    }
+    return sz.cx;
+}
+
 static void tunnel_panel_place_controls(void)
 {
     RECT rc;
-    int W, H, p = 8, gap = 4, row_h = 18, edit_h = 20, btn_w = 54;
-    int lbl_w = 52, cw, y, bottom, list_h, rw;
+    int W, H, p, gap, row_h, edit_h, btn_w, lbl_w, cw, y, bottom, list_h, rw;
+    int src_w, dst_w, rem_w, add_w, text_h;
+    HDC hdc;
+    HFONT oldf;
+    TEXTMETRICW tm;
 
     if (!g_tunnel_hwnd || !IsWindow(g_tunnel_hwnd))
         return;
@@ -2591,36 +2618,67 @@ static void tunnel_panel_place_controls(void)
     H = rc.bottom;
     if (W < 40 || H < 40)
         return;
+
+    /*
+     * Size everything from the scaled tab font so labels and controls
+     * are not clipped or overlapping at high DPI.
+     */
+    hdc = GetDC(g_tunnel_hwnd);
+    oldf = SelectObject(hdc, tab_label_font());
+    GetTextMetricsW(hdc, &tm);
+    text_h = tm.tmHeight;
+    p = tab_scale(8);
+    gap = tab_scale(4);
+    row_h = tab_scale(18);
+    if (row_h < text_h + tab_scale(4))
+        row_h = text_h + tab_scale(4);
+    edit_h = row_h + tab_scale(2);
+
+    rem_w = tunnel_text_width(hdc, "Remove");
+    add_w = tunnel_text_width(hdc, "Add");
+    btn_w = (rem_w > add_w ? rem_w : add_w) + tab_scale(18);
+    if (btn_w < tab_scale(48))
+        btn_w = tab_scale(48);
+
+    src_w = tunnel_text_width(hdc, "Source port");
+    dst_w = tunnel_text_width(hdc, "Destination");
+    lbl_w = (src_w > dst_w ? src_w : dst_w) + tab_scale(4);
+
+    SelectObject(hdc, oldf);
+    ReleaseDC(g_tunnel_hwnd, hdc);
+
+    if (lbl_w > W / 2)
+        lbl_w = W / 2;
     cw = W - 2 * p;
+    if (cw < 20)
+        cw = 20;
 
     y = p;
     tunnel_place(TUN_ID_LACCEPT, p, y, cw, row_h);
     y += row_h + gap;
     tunnel_place(TUN_ID_RACCEPT, p, y, cw, row_h);
-    y += row_h + gap + 4;
+    y += row_h + gap + gap;
 
     tunnel_place(TUN_ID_LBL_PORTS, p, y, cw - btn_w - gap, row_h);
     tunnel_place(TUN_ID_REMOVE, W - p - btn_w, y, btn_w, row_h);
     y += row_h + gap;
 
     bottom = row_h + gap + edit_h + gap + edit_h + gap +
-        row_h + 2 + row_h + p;
+        row_h + gap + row_h + p;
     list_h = H - y - gap - bottom;
-    if (list_h < 36)
-        list_h = H - y - gap - bottom;
-    if (list_h < 36)
-        list_h = 36;
+    if (list_h < row_h * 3)
+        list_h = row_h * 3;
     tunnel_place(TUN_ID_LIST, p, y, cw, list_h);
     y += list_h + gap;
 
     tunnel_place(TUN_ID_LBL_ADD, p, y, cw, row_h);
     y += row_h + gap;
-    tunnel_place(TUN_ID_LBL_SRC, p, y + 3, lbl_w, row_h);
+    tunnel_place(TUN_ID_LBL_SRC, p, y, lbl_w, edit_h);
     tunnel_place(TUN_ID_SOURCE, p + lbl_w + gap, y,
                  cw - lbl_w - gap - btn_w - gap, edit_h);
     tunnel_place(TUN_ID_ADD, W - p - btn_w, y, btn_w, edit_h);
     y += edit_h + gap;
-    tunnel_place(TUN_ID_LBL_DST, p, y + 3, lbl_w, row_h);
+    tunnel_place(TUN_ID_LBL_DST, p, y, lbl_w, edit_h);
     tunnel_place(TUN_ID_DEST, p + lbl_w + gap, y, cw - lbl_w - gap, edit_h);
     y += edit_h + gap;
 
@@ -2628,7 +2686,7 @@ static void tunnel_panel_place_controls(void)
     tunnel_place(TUN_ID_RAD_LOCAL, p, y, rw, row_h);
     tunnel_place(TUN_ID_RAD_REMOTE, p + rw, y, rw, row_h);
     tunnel_place(TUN_ID_RAD_DYNAMIC, p + 2 * rw, y, rw, row_h);
-    y += row_h + 2;
+    y += row_h + gap;
     tunnel_place(TUN_ID_RAD_AUTO, p, y, rw, row_h);
     tunnel_place(TUN_ID_RAD_V4, p + rw, y, rw, row_h);
     tunnel_place(TUN_ID_RAD_V6, p + 2 * rw, y, rw, row_h);
@@ -2929,6 +2987,53 @@ static void tunnel_panel_layout(WinGuiSeat *wgs, const RECT *rc)
                  SWP_NOZORDER | SWP_NOACTIVATE);
     tunnel_panel_place_controls();
     ShowWindow(g_tunnel_hwnd, SW_SHOWNA);
+}
+
+/*
+ * Re-apply the (possibly newly DPI-scaled) tab font to every frame-owned
+ * control so the input panels and the tunnel panel do not keep a stale
+ * or deleted font after the window moves to a monitor of another scale.
+ */
+static void frame_update_panel_fonts(void)
+{
+    static const int tun_ids[] = {
+        TUN_ID_LACCEPT, TUN_ID_RACCEPT, TUN_ID_LBL_PORTS, TUN_ID_REMOVE,
+        TUN_ID_LIST, TUN_ID_LBL_ADD, TUN_ID_LBL_SRC, TUN_ID_SOURCE,
+        TUN_ID_ADD, TUN_ID_LBL_DST, TUN_ID_DEST, TUN_ID_RAD_LOCAL,
+        TUN_ID_RAD_REMOTE, TUN_ID_RAD_DYNAMIC, TUN_ID_RAD_AUTO,
+        TUN_ID_RAD_V4, TUN_ID_RAD_V6,
+    };
+    HFONT font = tab_label_font();
+    int i;
+
+    if (g_batch_edit && IsWindow(g_batch_edit))
+        SendMessageW(g_batch_edit, WM_SETFONT, (WPARAM)font, FALSE);
+    for (i = 0; i < tab_count; i++) {
+        HWND h = tab_list[i]->batch_check;
+
+        if (h && IsWindow(h))
+            SendMessageW(h, WM_SETFONT, (WPARAM)font, FALSE);
+    }
+    if (g_quick_edit_btn && IsWindow(g_quick_edit_btn))
+        SendMessageW(g_quick_edit_btn, WM_SETFONT, (WPARAM)font, FALSE);
+    if (g_quick_combo && IsWindow(g_quick_combo))
+        SendMessageW(g_quick_combo, WM_SETFONT, (WPARAM)font, FALSE);
+    for (i = 0; i < g_quick_btn_count; i++) {
+        HWND h = g_quick_btn[i];
+
+        if (h && IsWindow(h))
+            SendMessageW(h, WM_SETFONT, (WPARAM)font, FALSE);
+    }
+    if (g_tunnel_hwnd && IsWindow(g_tunnel_hwnd)) {
+        for (i = 0; i < (int)lenof(tun_ids); i++) {
+            HWND h = GetDlgItem(g_tunnel_hwnd, tun_ids[i]);
+
+            if (h)
+                SendMessageW(h, WM_SETFONT, (WPARAM)font, FALSE);
+        }
+        if (g_tunnel_visible)
+            tunnel_panel_reload();
+    }
 }
 
 /*
@@ -3882,20 +3987,25 @@ static int pane_scrollbar_width(WinGuiSeat *wgs)
 }
 
 /*
- * The width of the main-window file transfer partition, in pixels, or 0
- * while that partition is hidden. Clamped so that a narrow window always
- * keeps room for the session panel on its right.
+ * The width of the left-hand partition (file transfer or tunnel panel),
+ * in pixels, or 0 while it is hidden. The logical width is scaled with
+ * the current DPI so the partition does not shrink relative to its
+ * scaled text on high-DPI monitors. It is clamped so that a narrow
+ * window always keeps room for the session panel on its right.
  */
 static int frame_side_panel_width(const RECT *fr)
 {
-    int w, maxw;
+    int logical_w, w, maxw;
 
     if (!tab_frame_hwnd || !fr)
         return 0;
-    w = g_tunnel_visible ? TUNNEL_PANEL_WIDTH : sftpgui_panel_width();
+    logical_w = g_tunnel_visible ? TUNNEL_PANEL_WIDTH : sftpgui_panel_width();
+    if (logical_w <= 0)
+        return 0;
+    w = tab_scale(logical_w);
     if (w <= 0)
         return 0;
-    maxw = (fr->right - fr->left) - 160;
+    maxw = (fr->right - fr->left) - tab_scale(160);
     if (maxw < 0)
         maxw = 0;
     if (w > maxw)
@@ -5811,6 +5921,8 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
                 init_fonts(w, 0, 0);
             }
         }
+
+        frame_update_panel_fonts();
 
         if (g_is_full_screen) {
             /*
