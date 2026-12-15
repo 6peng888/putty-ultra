@@ -193,6 +193,15 @@ struct WinGuiSeat {
      */
     bool batch_input_target;
     HWND batch_check;
+
+    /*
+     * The session's scrollbar, as a window of its own rather than the
+     * terminal window's non-client scroll bar, so that the frame can
+     * leave a strip above it for the tab number without taking any
+     * height from the terminal. Created on demand; NULL until then.
+     * See pane_scrollbar() in window.c.
+     */
+    HWND vscroll;
 };
 
 extern const LogPolicyVtable win_gui_logpolicy_vt; /* in dialog.c */

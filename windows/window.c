@@ -233,6 +233,7 @@ struct WinGuiSeatListNode wgslisthead = {
 #define TAB_PLUS_W 24       /* width of the "+" (new session) button */
 #define TAB_GAP 2           /* gap around tabs and rows */
 #define SPLIT_BORDER 2      /* border drawn around each pane of a split */
+#define PANE_NUM_H 16       /* strip above each session window, for its tab number */
 #define MAX_TABS 64
 static HWND tab_frame_hwnd = NULL;
 static WinGuiSeat **tab_list = NULL;
@@ -797,7 +798,13 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
         frame_build_menu();
     }
 
-        int winmode = WS_CHILD | WS_VSCROLL;
+        /*
+         * Deliberately without WS_VSCROLL: the session's scrollbar is a
+         * window of its own (see pane_scrollbar), which the frame puts
+         * beside the terminal and shortens at the top so that the tab
+         * number above it costs the terminal no height.
+         */
+        int winmode = WS_CHILD;
         int exwinmode = 0;
         /* Tab child windows must be borderless: no caption, border,
          * resize frame or system-menu buttons, so they cannot be dragged
@@ -808,8 +815,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
         wchar_t *uappname = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
         wgs->window_name = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
         wgs->icon_name = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
-        if (!conf_get_bool(wgs->conf, CONF_scrollbar))
-            winmode &= ~(WS_VSCROLL);
         if (conf_get_bool(wgs->conf, CONF_alwaysontop))
             exwinmode |= WS_EX_TOPMOST;
         if (conf_get_bool(wgs->conf, CONF_sunken_edge))
@@ -1241,6 +1246,11 @@ static void wgs_cleanup(WinGuiSeat *wgs)
             DestroyWindow(wgs->batch_check);
         wgs->batch_check = NULL;
     }
+    if (wgs->vscroll) {
+        if (IsWindow(wgs->vscroll))
+            DestroyWindow(wgs->vscroll);
+        wgs->vscroll = NULL;
+    }
     if (wgs->popup_menus[CTXMENU].menu)
         DestroyMenu(wgs->popup_menus[CTXMENU].menu);
     /* The SYSMENU is the window's own system menu; let Windows free it. */
@@ -1450,6 +1460,17 @@ static void tab_label(int idx, wchar_t *buf, size_t buflen)
 static int tab_strip_height(void)
 {
     return g_strip_h > 0 ? g_strip_h : tab_row_height();
+}
+
+/*
+ * Height of the strip left free above every session window. The frame
+ * paints the window's tab number in it, directly above the top of the
+ * window's scrollbar, so that a pane can be matched with its tab (and
+ * with the Ctrl+<digit> that switches to it) at a glance.
+ */
+static int pane_number_height(void)
+{
+    return tab_scale(PANE_NUM_H);
 }
 
 /* ===== Batch input panel (added modification) =====
@@ -2012,9 +2033,12 @@ static void tab_move(int from, int to)
  * internal node divides its own rectangle in two, either side by side
  * or one above the other.
  *
- * The tree is NULL while the frame shows a single session, which is
- * the normal state; it is built when the user asks for a split, and
- * torn down again when closing tabs leaves just one pane behind.
+ * Sessions that have been split form a group, and every group keeps its
+ * own tree: splitting one pair of tabs leaves the layouts of other
+ * pairs alone, so switching back to a tab of an earlier split finds its
+ * panes exactly as they were. Only one group is on show at a time - the
+ * one the active session belongs to.
+ *
  * `tab_active' still names one session, as it always has: the split
  * view is shown while that session has a pane of its own, and a tab
  * which has no pane (one the user picked from the strip in the middle
@@ -2029,7 +2053,12 @@ struct split_pane {
     struct split_pane *a, *b;     /* a = left/top, b = right/bottom */
 };
 
-static struct split_pane *g_split_root = NULL;
+struct split_group {
+    struct split_pane *root;
+    struct split_group *next;
+};
+
+static struct split_group *g_split_groups = NULL;
 
 static struct split_pane *split_leaf_new(WinGuiSeat *wgs)
 {
@@ -2078,10 +2107,58 @@ static struct split_pane *split_find_leaf(struct split_pane *n, WinGuiSeat *wgs)
     return r ? r : split_find_leaf(n->b, wgs);
 }
 
-/* Is this session one of the panes of the current split? */
+/* The group whose layout shows `wgs', or NULL if it has no pane. */
+static struct split_group *split_group_of(WinGuiSeat *wgs)
+{
+    for (struct split_group *g = g_split_groups; g; g = g->next)
+        if (split_find_leaf(g->root, wgs))
+            return g;
+    return NULL;
+}
+
+/*
+ * The layout on show: the group the active session belongs to. NULL
+ * when that session is not in any split, in which case it fills the
+ * frame on its own.
+ */
+static struct split_pane *split_root_current(void)
+{
+    struct split_group *g;
+
+    if (tab_active < 0 || tab_active >= tab_count)
+        return NULL;
+    g = split_group_of(tab_list[tab_active]);
+    return g ? g->root : NULL;
+}
+
+/* Is this session one of the panes of a split? */
 static bool split_has_pane(WinGuiSeat *wgs)
 {
-    return split_find_leaf(g_split_root, wgs) != NULL;
+    return split_group_of(wgs) != NULL;
+}
+
+/* Forget a group: both its layout and the group itself. */
+static void split_group_drop(struct split_group *g)
+{
+    struct split_group **pp;
+
+    if (!g)
+        return;
+
+    split_free(g->root);
+    for (pp = &g_split_groups; *pp; pp = &(*pp)->next)
+        if (*pp == g) {
+            *pp = g->next;
+            break;
+        }
+    sfree(g);
+}
+
+/* Forget every split there is: used while the last tabs are going. */
+static void split_clear_all(void)
+{
+    while (g_split_groups)
+        split_group_drop(g_split_groups);
 }
 
 /*
@@ -2140,33 +2217,41 @@ static struct split_pane *split_remove_from(struct split_pane *n,
 
 static void split_remove(WinGuiSeat *wgs)
 {
-    if (!g_split_root || !split_has_pane(wgs))
+    struct split_group *g = split_group_of(wgs);
+
+    if (!g)
         return;
 
-    g_split_root = split_remove_from(g_split_root, wgs);
+    g->root = split_remove_from(g->root, wgs);
 
     /*
      * One pane left is not a split at all: that session fills the frame
      * and the other tabs behave as they always have.
      */
-    if (g_split_root && g_split_root->leaf) {
-        sfree(g_split_root);
-        g_split_root = NULL;
+    if (g->root && g->root->leaf) {
+        sfree(g->root);
+        g->root = NULL;
     }
+    if (!g->root)
+        split_group_drop(g);
 }
 
 /*
- * "Cancel Split Screen": throw the whole layout away and go back to
- * showing the active session by itself, filling the frame. Every
- * session that was on screen in a pane becomes an ordinary tab again.
+ * "Cancel Split Screen": throw the layout the active session is part of
+ * away and go back to showing that session by itself, filling the
+ * frame. Every session that was on screen in one of its panes becomes
+ * an ordinary tab again; splits other tabs were given are left alone,
+ * so switching to them still finds their panes in place.
  */
 static void split_cancel(void)
 {
-    if (!g_split_root)
+    struct split_group *g = (tab_active >= 0 && tab_active < tab_count) ?
+        split_group_of(tab_list[tab_active]) : NULL;
+
+    if (!g)
         return;
 
-    split_free(g_split_root);
-    g_split_root = NULL;
+    split_group_drop(g);
     tab_relayout();
 }
 
@@ -2225,23 +2310,55 @@ static void split_inset_rect(RECT *rc, int inset)
  * thing on screen at the moment? */
 static bool split_view_active(void)
 {
-    return g_split_root && tab_active >= 0 && tab_active < tab_count &&
-        split_has_pane(tab_list[tab_active]);
+    return split_root_current() != NULL;
 }
 
 /*
- * The rectangle the frame wants a terminal window to occupy, in the
- * frame's client coordinates. Normally that is the whole area below the
- * tab strip; while the split view is on show, it is the slot that
- * session has been given, inset slightly so that the frame's background
- * shows as a border around it.
+ * Move the top of a session's scrollbar rectangle down to leave the
+ * strip that shows its tab number free, so that the number takes its
+ * space from the scrollbar rather than from the terminal itself.
+ */
+static void rc_leave_pane_number(RECT *rc)
+{
+    int h = pane_number_height();
+
+    if (rc->bottom - rc->top > h + 1)
+        rc->top += h;
+}
+
+/* Is this session's scrollbar meant to be on show? */
+static bool pane_scrollbar_shown(WinGuiSeat *wgs)
+{
+    return conf_get_bool(wgs->conf, is_full_screen(wgs) ?
+                         CONF_scrollbar_in_fullscreen : CONF_scrollbar);
+}
+
+/*
+ * Width of the column reserved on the right of a session for its
+ * scrollbar, which is 0 when the session has no scrollbar and so its
+ * terminal keeps the whole width of the pane.
+ */
+static int pane_scrollbar_width(WinGuiSeat *wgs)
+{
+    int w = GetSystemMetrics(SM_CXVSCROLL);
+
+    if (!pane_scrollbar_shown(wgs))
+        return 0;
+    return w > 0 ? w : tab_scale(17);
+}
+
+/*
+ * The pane a session occupies, in the frame's client coordinates:
+ * normally that is the whole area below the tab strip; while the split
+ * view is on show, it is the slot that session has been given, inset
+ * slightly so that the frame's background shows as a border around it.
  *
- * Returns false when the frame has no place for this window at all:
+ * Returns false when the frame has no place for this session at all:
  * either it cannot hold it (it is minimised, or has been shrunk below
  * the tab strip), or the split view is on show and the session has no
- * pane, in which case the window stays hidden and untouched.
+ * pane, in which case its windows stay hidden and untouched.
  */
-static bool frame_term_target(WinGuiSeat *wgs, RECT *rc)
+static bool frame_pane_rect(WinGuiSeat *wgs, RECT *rc)
 {
     RECT fr;
     int sh;
@@ -2254,8 +2371,9 @@ static bool frame_term_target(WinGuiSeat *wgs, RECT *rc)
     if (fr.right - fr.left <= 0 || fr.bottom - g_batch_h - sh <= 0)
         return false;
 
-    if (g_split_root) {
+    if (split_view_active()) {
         RECT area;
+        struct split_pane *root = split_root_current();
         struct split_pane *pane;
 
         /*
@@ -2267,9 +2385,9 @@ static bool frame_term_target(WinGuiSeat *wgs, RECT *rc)
         area.top = sh;
         area.right = fr.right;
         area.bottom = fr.bottom - g_batch_h;
-        split_compute(g_split_root, area);
+        split_compute(root, area);
 
-        pane = split_find_leaf(g_split_root, wgs);
+        pane = split_find_leaf(root, wgs);
         if (pane) {
             *rc = pane->rect;
             split_inset_rect(rc, tab_scale(SPLIT_BORDER));
@@ -2277,8 +2395,7 @@ static bool frame_term_target(WinGuiSeat *wgs, RECT *rc)
         }
 
         /* In the split view only its panes are on screen. */
-        if (split_view_active())
-            return false;
+        return false;
     }
 
     rc->left = 0;
@@ -2286,6 +2403,100 @@ static bool frame_term_target(WinGuiSeat *wgs, RECT *rc)
     rc->right = fr.right;
     rc->bottom = fr.bottom - g_batch_h;
     return true;
+}
+
+/*
+ * The rectangle the frame wants a terminal window to occupy: its pane,
+ * less the column reserved on the right for the scrollbar. The whole
+ * height of the pane is the terminal's, so the strip carrying the tab
+ * number never costs the terminal a row.
+ */
+static bool frame_term_target(WinGuiSeat *wgs, RECT *rc)
+{
+    int w = pane_scrollbar_width(wgs);
+
+    if (!frame_pane_rect(wgs, rc))
+        return false;
+    if (w > 0 && rc->right - rc->left > w)
+        rc->right -= w;
+    return true;
+}
+
+/*
+ * Where a session's scrollbar window goes: the column reserved on the
+ * right of its pane, with its top moved down to leave the strip that
+ * carries the tab number free above it.
+ */
+static bool frame_scrollbar_target(WinGuiSeat *wgs, RECT *rc)
+{
+    RECT pane;
+    int w = pane_scrollbar_width(wgs);
+
+    if (w <= 0 || !frame_pane_rect(wgs, &pane))
+        return false;
+
+    rc->left = pane.right - w;
+    rc->right = pane.right;
+    rc->top = pane.top;
+    rc->bottom = pane.bottom;
+    rc_leave_pane_number(rc);
+    return true;
+}
+
+/* The strip above a session's scrollbar, where its tab number is
+ * painted. */
+static bool frame_number_rect(WinGuiSeat *wgs, RECT *rc)
+{
+    RECT sb;
+
+    if (!frame_scrollbar_target(wgs, &sb))
+        return false;
+
+    rc->left = sb.left;
+    rc->right = sb.right;
+    rc->top = sb.top - pane_number_height();
+    rc->bottom = sb.top;
+    return true;
+}
+
+/*
+ * A session's scrollbar, as a window of its own rather than the
+ * terminal window's non-client scroll bar: the frame can leave a strip
+ * above a window of its own, which is how the tab number gets its space
+ * without shortening the terminal. Made on demand, as a child of the
+ * frame, so that the WM_VSCROLL messages it sends arrive at the frame
+ * (see FrameWndProc) and can be passed on to the session it belongs to.
+ */
+static HWND pane_scrollbar(WinGuiSeat *wgs)
+{
+    if (!wgs->vscroll && tab_frame_hwnd)
+        wgs->vscroll = CreateWindowExW(
+            0, L"SCROLLBAR", NULL, WS_CHILD | SBS_VERT,
+            0, 0, 0, 0, tab_frame_hwnd, NULL, hinst, NULL);
+    return wgs->vscroll;
+}
+
+/*
+ * Put a session's scrollbar where its pane wants it, or hide it when
+ * the session is not on screen or has its scrollbar turned off.
+ */
+static void tab_place_scrollbar(WinGuiSeat *w, bool on_screen)
+{
+    RECT r;
+
+    if (!on_screen || !pane_scrollbar_shown(w) ||
+        !frame_scrollbar_target(w, &r)) {
+        if (w->vscroll)
+            ShowWindow(w->vscroll, SW_HIDE);
+        return;
+    }
+
+    if (!pane_scrollbar(w))
+        return;
+    SetWindowPos(w->vscroll, NULL, r.left, r.top,
+                 r.right - r.left, r.bottom - r.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(w->vscroll, SW_SHOW);
 }
 
 /*
@@ -2309,15 +2520,16 @@ static bool split_pane_slot(WinGuiSeat *wgs, RECT *rc)
 
     {
         RECT area;
+        struct split_pane *root = split_root_current();
         struct split_pane *pane;
 
         area.left = 0;
         area.top = sh;
         area.right = fr.right;
         area.bottom = fr.bottom - g_batch_h;
-        split_compute(g_split_root, area);
+        split_compute(root, area);
 
-        pane = split_find_leaf(g_split_root, wgs);
+        pane = split_find_leaf(root, wgs);
         if (!pane)
             return false;
         *rc = pane->rect;
@@ -2358,9 +2570,13 @@ static WinGuiSeat *split_pane_at_screen(POINT pt)
 {
     RECT fr, area;
     int sh;
-    struct split_pane *pane;
+    struct split_pane *root, *pane;
 
-    if (!split_view_active() || !tab_frame_hwnd || !g_split_root)
+    if (!split_view_active() || !tab_frame_hwnd)
+        return NULL;
+
+    root = split_root_current();
+    if (!root)
         return NULL;
 
     GetClientRect(tab_frame_hwnd, &fr);
@@ -2372,10 +2588,10 @@ static WinGuiSeat *split_pane_at_screen(POINT pt)
     area.top = sh;
     area.right = fr.right;
     area.bottom = fr.bottom - g_batch_h;
-    split_compute(g_split_root, area);
+    split_compute(root, area);
 
     ScreenToClient(tab_frame_hwnd, &pt);
-    pane = split_pane_at_point(g_split_root, pt);
+    pane = split_pane_at_point(root, pt);
     return pane ? pane->wgs : NULL;
 }
 
@@ -2387,12 +2603,16 @@ static WinGuiSeat *split_pane_at_screen(POINT pt)
  */
 static bool split_swap_panes(WinGuiSeat *a, WinGuiSeat *b)
 {
+    struct split_group *g;
     struct split_pane *la, *lb;
 
-    if (!g_split_root || !a || !b || a == b)
+    if (!a || !b || a == b)
         return false;
-    la = split_find_leaf(g_split_root, a);
-    lb = split_find_leaf(g_split_root, b);
+    g = split_group_of(a);
+    if (!g)
+        return false;
+    la = split_find_leaf(g->root, a);
+    lb = split_find_leaf(g->root, b);
     if (!la || !lb || la == lb)
         return false;
     la->wgs = b;
@@ -2602,26 +2822,33 @@ static INT_PTR CALLBACK SplitSelProc(HWND hwnd, UINT msg,
 /*
  * Divide the pane showing `target', putting `newseat' to its right (or
  * below it). The pane being divided may be the whole display area, when
- * there is no split at all, or any pane of an existing split: only that
- * pane's rectangle is halved, so a split of a split nests naturally.
+ * `target' is not in a split at all, or any pane of the split it is
+ * part of: only that pane's rectangle is halved, so a split of a split
+ * nests naturally.
+ *
+ * When `target' is not part of an existing split, the pair gets a group
+ * of its own rather than replacing the layout that is already set up:
+ * other sessions keep the splits they were given, and switching back to
+ * one of them finds its panes still there.
  */
 static void split_pane_of(WinGuiSeat *target, WinGuiSeat *newseat,
                           bool horizontal)
 {
+    struct split_group *g;
+
     if (!target || !newseat)
         return;
 
-    if (!g_split_root || !split_insert(g_split_root, target, newseat,
-                                       horizontal)) {
-        /*
-         * There is no pane to divide: either no split exists at all, or
-         * the target session is not part of the current one, in which
-         * case it is filling the frame on its own and the whole display
-         * area is its pane. Either way, start a fresh layout.
-         */
-        split_free(g_split_root);
-        g_split_root = split_node_new(horizontal, split_leaf_new(target),
-                                      split_leaf_new(newseat));
+    g = split_group_of(target);
+    if (g) {
+        /* Divide the pane `target' already has in its own split. */
+        split_insert(g->root, target, newseat, horizontal);
+    } else {
+        g = snew(struct split_group);
+        g->root = split_node_new(horizontal, split_leaf_new(target),
+                                 split_leaf_new(newseat));
+        g->next = g_split_groups;
+        g_split_groups = g;
     }
 
     tab_relayout();
@@ -2687,7 +2914,7 @@ static void frame_pane_focused(WinGuiSeat *wgs)
 {
     int idx;
 
-    if (!g_split_root || !tab_frame_hwnd || !wgs || !split_has_pane(wgs))
+    if (!tab_frame_hwnd || !wgs || !split_has_pane(wgs))
         return;
 
     idx = tab_find(wgs);
@@ -2739,12 +2966,15 @@ static void tab_relayout(void)
     tiled = split_view_active();
 
     if (tiled) {
+        struct split_pane *root = split_root_current();
+
         for (int i = 0; i < tab_count; i++) {
             WinGuiSeat *w = tab_list[i];
             RECT r;
 
-            if (!split_find_leaf(g_split_root, w)) {
+            if (!split_find_leaf(root, w)) {
                 ShowWindow(w->term_hwnd, SW_HIDE);
+                tab_place_scrollbar(w, false);
                 continue;
             }
             /* Place it before showing it, so a pane coming back does not
@@ -2754,14 +2984,25 @@ static void tab_relayout(void)
                              r.right - r.left, r.bottom - r.top,
                              SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
             ShowWindow(w->term_hwnd, SW_SHOW);
+            tab_place_scrollbar(w, true);
         }
     } else {
         for (int i = 0; i < tab_count; i++) {
             WinGuiSeat *w = tab_list[i];
+            RECT r;
+
+            /*
+             * Use the same rectangle the window is pinned to (see
+             * frame_term_target), so that the column reserved for the
+             * scrollbar on its right is honoured here as well.
+             */
+            if (frame_term_target(w, &r))
+                SetWindowPos(w->term_hwnd, i == tab_active ? HWND_TOP : NULL,
+                             r.left, r.top, r.right - r.left,
+                             r.bottom - r.top,
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
             ShowWindow(w->term_hwnd, i == tab_active ? SW_SHOW : SW_HIDE);
-            SetWindowPos(w->term_hwnd, i == tab_active ? HWND_TOP : NULL,
-                         0, sh, cw, ch - sh - g_batch_h,
-                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+            tab_place_scrollbar(w, i == tab_active);
         }
     }
     InvalidateRect(tab_frame_hwnd, NULL, true);
@@ -3955,6 +4196,46 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         HFONT oldf = SelectObject(hdc, tab_label_font());
         SetBkMode(hdc, TRANSPARENT);
 
+        /*
+         * The tab number of every session on screen, painted in the
+         * strip left free above its scrollbar (see frame_number_rect).
+         * The scrollbar is a window of its own, so this strip costs the
+         * terminal no height, and the number sits exactly over the
+         * column the scrollbar occupies - each pane can be told apart
+         * and matched with the tab carrying the same number, which is
+         * the one Ctrl+<digit> switches to.
+         */
+        for (int i = 0; i < tab_count; i++) {
+            WinGuiSeat *w = tab_list[i];
+            RECT num;
+            wchar_t text[32];
+            bool lit;
+
+            /* Only a pane whose scrollbar is on show has the strip. */
+            if (!w->vscroll || !IsWindowVisible(w->vscroll) ||
+                !frame_number_rect(w, &num))
+                continue;
+
+            _snwprintf(text, lenof(text), L"%d", i + 1);
+            text[lenof(text) - 1] = L'\0';
+
+            /*
+             * A pane painted in the highlight colour - the active one of
+             * a split screen, or the one a dragged pane would swap with
+             * - takes the highlight's text colour so the number stays
+             * readable. A window shown on its own has no ring behind
+             * it, so there the strip is the frame's plain background and
+             * the number keeps the normal text colour.
+             */
+            lit = (split_view_active() && i == tab_active) ||
+                (g_pane_drag_active && g_pane_drag_over == w);
+
+            SetTextColor(hdc, GetSysColor(lit ? COLOR_HIGHLIGHTTEXT :
+                                          COLOR_BTNTEXT));
+            DrawTextW(hdc, text, -1, &num,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+
         int closew = tab_scale(TAB_CLOSE_W);
 
         for (int i = 0; i < g_tabcount; i++) {
@@ -4327,6 +4608,46 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
             }
         }
         return DefWindowProcW(hwnd, message, wParam, lParam);
+      }
+
+      case WM_VSCROLL: {
+        /*
+         * A pane's scrollbar is a window of its own (see
+         * pane_scrollbar), so the messages the user makes by clicking it
+         * arrive here rather than at the terminal: pass them on to the
+         * session that owns it, which handles them exactly as it did
+         * when its own window carried the scrollbar.
+         */
+        HWND sb = (HWND)lParam;
+
+        for (int i = 0; i < tab_count; i++) {
+            if (sb && tab_list[i]->vscroll == sb) {
+                WinGuiSeat *w = tab_list[i];
+                bool was_in_loop = w->in_scrollbar_loop;
+
+                /*
+                 * While the user holds this scrollbar, its own tracking
+                 * loop is what sends the messages, so our message loop
+                 * is not running: mark that, exactly as the terminal
+                 * would if the scrollbar were part of its own window, so
+                 * that it repaints on every step instead of waiting for
+                 * a cooldown timer that cannot fire yet.
+                 */
+                w->in_scrollbar_loop = true;
+                SendMessage(w->term_hwnd, WM_VSCROLL, wParam, 0);
+                w->in_scrollbar_loop = was_in_loop;
+
+                /*
+                 * A scrollbar must never take the keyboard with it: if
+                 * this one somehow ended up with the focus, hand it back
+                 * to the pane it belongs to, so typing carries on there.
+                 */
+                if (GetFocus() == sb)
+                    SetFocus(w->term_hwnd);
+                break;
+            }
+        }
+        return 0;
       }
 
       case WM_SYSCOMMAND: {
@@ -4798,7 +5119,13 @@ static void new_session_finish(WinGuiSeat *wgs)
 
     }
 
-        int winmode = WS_CHILD | WS_VSCROLL;
+        /*
+         * Deliberately without WS_VSCROLL: the session's scrollbar is a
+         * window of its own (see pane_scrollbar), which the frame puts
+         * beside the terminal and shortens at the top so that the tab
+         * number above it costs the terminal no height.
+         */
+        int winmode = WS_CHILD;
         int exwinmode = 0;
         /* Tab child windows must be borderless: no caption, border,
          * resize frame or system-menu buttons, so they cannot be dragged
@@ -4809,8 +5136,6 @@ static void new_session_finish(WinGuiSeat *wgs)
         wchar_t *uappname = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
         wgs->window_name = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
         wgs->icon_name = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
-        if (!conf_get_bool(wgs->conf, CONF_scrollbar))
-            winmode &= ~(WS_VSCROLL);
         if (conf_get_bool(wgs->conf, CONF_alwaysontop))
             exwinmode |= WS_EX_TOPMOST;
         if (conf_get_bool(wgs->conf, CONF_sunken_edge))
@@ -6548,10 +6873,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                      * left to closing the frame itself.
                      */
                     tab_active = -1;
-                    if (g_split_root) {
-                        split_free(g_split_root);
-                        g_split_root = NULL;
-                    }
+                    split_clear_all();
                     if (!g_closing_all) {
                         frame_reset_title();
                         tab_relayout();
@@ -7555,13 +7877,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
           case SB_THUMBTRACK: {
             /*
              * Use GetScrollInfo instead of HIWORD(wParam) to get
-             * 32-bit scroll position.
+             * 32-bit scroll position. The scrollbar is a window of its
+             * own (see pane_scrollbar), so the position is tracked
+             * there, and the frame has already forwarded the message
+             * here.
              */
             SCROLLINFO si;
 
             si.cbSize = sizeof(si);
             si.fMask = SIF_TRACKPOS;
-            if (GetScrollInfo(hwnd, SB_VERT, &si) == 0)
+            if (!wgs->vscroll ||
+                GetScrollInfo(wgs->vscroll, SB_CTL, &si) == 0)
                 si.nTrackPos = HIWORD(wParam);
             term_scroll(wgs->term, 1, si.nTrackPos);
             break;
@@ -9277,10 +9603,20 @@ static void wintw_set_icon_title(TermWin *tw, const char *title, int codepage)
 static void wintw_set_scrollbar(TermWin *tw, int total, int start, int page)
 {
     WinGuiSeat *wgs = container_of(tw, WinGuiSeat, termwin);
+    HWND sb;
     SCROLLINFO si;
 
-    if (!conf_get_bool(wgs->conf, is_full_screen(wgs) ?
-                       CONF_scrollbar_in_fullscreen : CONF_scrollbar))
+    /*
+     * The scrollbar belongs to a window of its own rather than to the
+     * terminal, so that the frame can shorten it at the top for the tab
+     * number (see pane_scrollbar). Make sure it exists before setting
+     * its range, or the first update after the session starts would be
+     * lost.
+     */
+    if (!pane_scrollbar_shown(wgs))
+        return;
+    sb = pane_scrollbar(wgs);
+    if (!sb)
         return;
 
     si.cbSize = sizeof(si);
@@ -9289,8 +9625,7 @@ static void wintw_set_scrollbar(TermWin *tw, int total, int start, int page)
     si.nMax = total - 1;
     si.nPage = page;
     si.nPos = start;
-    if (wgs->term_hwnd)
-        SetScrollInfo(wgs->term_hwnd, SB_VERT, &si, true);
+    SetScrollInfo(sb, SB_CTL, &si, true);
 }
 
 static bool wintw_setup_draw_ctx(TermWin *tw)
@@ -10298,45 +10633,16 @@ static void frame_check_fullscreen_item(bool checked)
 }
 
 /*
- * (Re)apply the scroll-bar setting to every terminal. Going full screen
- * switches the terminals over to the "scrollbar in fullscreen" option,
- * so this has to be redone whenever that mode changes.
+ * (Re)apply the scroll-bar setting to every session. Each session's
+ * scrollbar is a window of its own (see pane_scrollbar), so whether it
+ * is on show - and whether the terminal has to give up the column it
+ * occupies - is part of the frame's layout. Going full screen switches
+ * the sessions over to the "scrollbar in fullscreen" option, so this has
+ * to be redone whenever that mode changes.
  */
 static void frame_sync_scrollbars(void)
 {
-    for (int i = 0; i < tab_count; i++) {
-        WinGuiSeat *w = tab_list[i];
-        LONG oldstyle, style;
-
-        oldstyle = style = GetWindowLongPtr(w->term_hwnd, GWL_STYLE);
-        if (conf_get_bool(w->conf, g_is_full_screen ?
-                          CONF_scrollbar_in_fullscreen : CONF_scrollbar))
-            style |= WS_VSCROLL;
-        else
-            style &= ~WS_VSCROLL;
-
-        if (style != oldstyle) {
-            SetWindowLongPtr(w->term_hwnd, GWL_STYLE, style);
-            SetWindowPos(w->term_hwnd, NULL, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
-                         SWP_NOACTIVATE | SWP_FRAMECHANGED);
-        }
-
-        /*
-         * Adding or removing the scroll bar changes this window's client
-         * area without changing the window itself, so no WM_SIZE
-         * arrives to re-fit the terminal to it; do that here. (term_size
-         * ignores a call that doesn't actually change the size, so this
-         * is cheap when the setting did not change.)
-         */
-        {
-            RECT cr;
-            GetClientRect(w->term_hwnd, &cr);
-            wm_size_resize_term(w, MAKELPARAM(cr.right - cr.left,
-                                              cr.bottom - cr.top));
-            recompute_window_offset(w);
-        }
-    }
+    tab_relayout();
 }
 
 /*
