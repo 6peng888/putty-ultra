@@ -27,6 +27,8 @@ PuTTY source code patch README
 cmake -S . -B build-static -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXE_LINKER_FLAGS="-static"
 cmake --build build-static -j 8
 
+注意：若使用 UCRT 版工具链编译，Win7 需要安装 KB2999226，否则会提示缺少 api-ms-win-crt-runtime-l1-1-0.dll。
+
 
 PuTTY source code README
 ========================
