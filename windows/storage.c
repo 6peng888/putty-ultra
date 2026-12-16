@@ -1427,6 +1427,24 @@ static void gui_prefs_set_line(struct gui_prefs *prefs,
     else if (namelen == strlen("open_main_window") &&
              !memcmp(line, "open_main_window", namelen))
         prefs->open_main_window = value;
+    else if (namelen == strlen("warn_on_close") &&
+             !memcmp(line, "warn_on_close", namelen))
+        prefs->warn_on_close = value;
+    else if (namelen == strlen("alt_f4") &&
+             !memcmp(line, "alt_f4", namelen))
+        prefs->alt_f4 = value;
+    else if (namelen == strlen("alt_space") &&
+             !memcmp(line, "alt_space", namelen))
+        prefs->alt_space = value;
+    else if (namelen == strlen("alt_only") &&
+             !memcmp(line, "alt_only", namelen))
+        prefs->alt_only = value;
+    else if (namelen == strlen("always_on_top") &&
+             !memcmp(line, "always_on_top", namelen))
+        prefs->always_on_top = value;
+    else if (namelen == strlen("fullscreen_on_alt_enter") &&
+             !memcmp(line, "fullscreen_on_alt_enter", namelen))
+        prefs->fullscreen_on_alt_enter = value;
 }
 
 void gui_prefs_load(struct gui_prefs *prefs)
@@ -1443,6 +1461,12 @@ void gui_prefs_load(struct gui_prefs *prefs)
     prefs->file_transfer_show = false;
     prefs->tunnel_show = false;
     prefs->open_main_window = false;
+    prefs->warn_on_close = true;
+    prefs->alt_f4 = true;
+    prefs->alt_space = false;
+    prefs->alt_only = false;
+    prefs->always_on_top = false;
+    prefs->fullscreen_on_alt_enter = false;
 
     sb = read_arrangement_file(GUI_PREFS_FILE);
     if (!sb) {
@@ -1525,6 +1549,13 @@ void gui_prefs_save(const struct gui_prefs *prefs)
             prefs->tunnel_show ? 1 : 0);
     put_fmt(sb, "open_main_window=%d\r\n",
             prefs->open_main_window ? 1 : 0);
+    put_fmt(sb, "warn_on_close=%d\r\n", prefs->warn_on_close ? 1 : 0);
+    put_fmt(sb, "alt_f4=%d\r\n", prefs->alt_f4 ? 1 : 0);
+    put_fmt(sb, "alt_space=%d\r\n", prefs->alt_space ? 1 : 0);
+    put_fmt(sb, "alt_only=%d\r\n", prefs->alt_only ? 1 : 0);
+    put_fmt(sb, "always_on_top=%d\r\n", prefs->always_on_top ? 1 : 0);
+    put_fmt(sb, "fullscreen_on_alt_enter=%d\r\n",
+            prefs->fullscreen_on_alt_enter ? 1 : 0);
     write_arrangement_file(GUI_PREFS_FILE, sb);
     strbuf_free(sb);
 

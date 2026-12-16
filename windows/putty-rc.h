@@ -16,7 +16,6 @@
 #define IDD_HOSTKEY      114
 #define IDD_HK_MOREINFO  116
 #define IDD_CA_CONFIG    117
-#define IDD_PREFS        118
 #define IDD_SPLITBOX     119
 #define IDD_QUICKBOX     120
 
@@ -47,11 +46,6 @@
 #define IDC_HKI_SHA256  1000
 #define IDC_HKI_MD5     1001
 #define IDC_HKI_PUBKEY  1002
-
-#define IDC_PREF_CTRLDIGIT   1001
-#define IDC_PREF_CTRLSHIFTW  1002
-#define IDC_PREF_BATCH_CTRLENTER 1004
-#define IDC_PREF_OPENMAIN    1005
 
 #define IDC_SPLIT_LABEL      1010
 #define IDC_SPLIT_LIST       1011

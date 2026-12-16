@@ -857,8 +857,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
         wchar_t *uappname = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
         wgs->window_name = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
         wgs->icon_name = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
-        if (conf_get_bool(wgs->conf, CONF_alwaysontop))
-            exwinmode |= WS_EX_TOPMOST;
         if (conf_get_bool(wgs->conf, CONF_sunken_edge))
             exwinmode |= WS_EX_CLIENTEDGE;
 
@@ -5135,7 +5133,7 @@ static void close_tab(int idx, bool always_warn)
         return;
     WinGuiSeat *w = tab_list[idx];
     if (w->backend && !w->session_closed &&
-        (always_warn || conf_get_bool(w->conf, CONF_warn_on_close))) {
+        (always_warn || gui_prefs_get()->warn_on_close)) {
         /*
          * Warn the same way the terminal window's own close box does,
          * including the backend's note about any downstream
@@ -6398,18 +6396,6 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
              * menu appears.
              */
             frame_strip_system_menu_mnemonics((HMENU)wParam);
-            /*
-             * A split needs another session to put in the new pane, so
-             * these are greyed out while there is none: the last tab of
-             * all, or every other tab already showing in a pane.
-             */
-            DWORD flags = split_candidate_count() > 0 ?
-                MF_ENABLED : MF_GRAYED;
-
-            EnableMenuItem((HMENU)wParam, IDM_SPLIT_LR,
-                           MF_BYCOMMAND | flags);
-            EnableMenuItem((HMENU)wParam, IDM_SPLIT_TB,
-                           MF_BYCOMMAND | flags);
             /* The batch input panel item is a toggle: check it while
              * the panel is on show. The quick input panel is another. */
             CheckMenuItem((HMENU)wParam, IDM_BATCHINPUT, MF_BYCOMMAND |
@@ -6467,6 +6453,18 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
             }
             EnableMenuItem((HMENU)wParam, IDM_DUPCHANNEL, MF_BYCOMMAND |
                            (candup ? MF_ENABLED : MF_GRAYED));
+            /*
+             * A split needs another session to put in the new pane, so
+             * these are greyed out while there is none: the last tab of
+             * all, or every other tab already showing in a pane.
+             */
+            DWORD split_flags = split_candidate_count() > 0 ?
+                MF_ENABLED : MF_GRAYED;
+
+            EnableMenuItem((HMENU)wParam, IDM_SPLIT_LR,
+                           MF_BYCOMMAND | split_flags);
+            EnableMenuItem((HMENU)wParam, IDM_SPLIT_TB,
+                           MF_BYCOMMAND | split_flags);
             /*
              * Cancelling the split screen is offered only for a tab
              * that is on screen as one of its panes: the tab clicked to
@@ -6814,7 +6812,8 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
       }
 
       case WM_CLOSE:
-        if (message_box_i18n(tab_frame_hwnd,
+        if (!gui_prefs_get()->warn_on_close ||
+            message_box_i18n(tab_frame_hwnd,
                              "Close all PuTTY sessions and exit?",
                              "PuTTY",
                              MB_ICONWARNING | MB_OKCANCEL) == IDOK) {
@@ -6988,6 +6987,15 @@ static int message_box_i18n(HWND hwnd, const char *text, const char *caption,
     return r;
 }
 
+void win_gui_apply_preferences(void)
+{
+    if (!tab_frame_hwnd || !IsWindow(tab_frame_hwnd))
+        return;
+    SetWindowPos(tab_frame_hwnd,
+                 gui_prefs_get()->always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST,
+                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
 static void frame_build_menu(void)
 {
     HMENU sm = GetSystemMenu(tab_frame_hwnd, false);
@@ -7014,14 +7022,6 @@ static void frame_build_menu(void)
     menu_add(sm, MF_ENABLED, IDM_SHOWLOG, "&Event Log");
     AppendMenu(sm, MF_SEPARATOR, 0, 0);
     menu_add(sm, MF_ENABLED, IDM_FULLSCREEN, "&Full Screen");
-    AppendMenu(sm, MF_SEPARATOR, 0, 0);
-    /*
-     * Split screen. Both items divide the pane of the active session,
-     * which is the whole window when nothing is split yet, so a pane of
-     * an existing split can itself be split again.
-     */
-    menu_add(sm, MF_ENABLED, IDM_SPLIT_LR, "Split &Left/Right...");
-    menu_add(sm, MF_ENABLED, IDM_SPLIT_TB, "Split &Top/Bottom...");
     AppendMenu(sm, MF_SEPARATOR, 0, 0);
     /*
      * Batch input panel visibility. A toggle rather than a dialogue
@@ -7058,6 +7058,13 @@ static void frame_build_menu(void)
     /* Enabled on demand in WM_INITMENUPOPUP: only when the selected
      * session is a live SSH connection it can share. */
     menu_add(frame_tab_menu, MF_GRAYED, IDM_DUPCHANNEL, "Duplicate channel");
+    /*
+     * Split screen. Both items divide the pane of the active session,
+     * which is the whole window when nothing is split yet, so a pane of
+     * an existing split can itself be split again.
+     */
+    menu_add(frame_tab_menu, MF_ENABLED, IDM_SPLIT_LR, "Split &Left/Right...");
+    menu_add(frame_tab_menu, MF_ENABLED, IDM_SPLIT_TB, "Split &Top/Bottom...");
     /* Enabled on demand in WM_INITMENUPOPUP: only for a tab that is one
      * of the panes of the split screen currently on show. */
     menu_add(frame_tab_menu, MF_GRAYED, IDM_SPLIT_OFF,
@@ -7078,6 +7085,8 @@ static void frame_build_menu(void)
     g_tunnel_visible = gui_prefs_get()->tunnel_show;
     sftpgui_panel_set_visible(!g_tunnel_visible &&
                               gui_prefs_get()->file_transfer_show);
+
+    win_gui_apply_preferences();
 }
 
 /*
@@ -7141,8 +7150,6 @@ static void new_session_finish(WinGuiSeat *wgs)
         wchar_t *uappname = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
         wgs->window_name = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
         wgs->icon_name = dup_mb_to_wc(DEFAULT_CODEPAGE, appname);
-        if (conf_get_bool(wgs->conf, CONF_alwaysontop))
-            exwinmode |= WS_EX_TOPMOST;
         if (conf_get_bool(wgs->conf, CONF_sunken_edge))
             exwinmode |= WS_EX_CLIENTEDGE;
 
@@ -8826,7 +8833,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                         additional ? "\n" : "",
                         additional ? additional : "");
         if (wgs->session_closed ||
-            !conf_get_bool(wgs->conf, CONF_warn_on_close) ||
+            !gui_prefs_get()->warn_on_close ||
             message_box_i18n(hwnd, msg, title,
                              MB_ICONWARNING | MB_OKCANCEL | MB_DEFBUTTON1)
             == IDOK)
@@ -9125,18 +9132,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                     GetWindowLongPtr(hwnd, GWL_EXSTYLE);
 
                 nexflag = exflag;
-                if (conf_get_bool(wgs->conf, CONF_alwaysontop) !=
-                    conf_get_bool(prev_conf, CONF_alwaysontop)) {
-                    if (conf_get_bool(wgs->conf, CONF_alwaysontop)) {
-                        nexflag |= WS_EX_TOPMOST;
-                        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                                     SWP_NOMOVE | SWP_NOSIZE);
-                    } else {
-                        nexflag &= ~(WS_EX_TOPMOST);
-                        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
-                                     SWP_NOMOVE | SWP_NOSIZE);
-                    }
-                }
                 if (conf_get_bool(wgs->conf, CONF_sunken_edge))
                     nexflag |= WS_EX_CLIENTEDGE;
                 else
@@ -11233,16 +11228,16 @@ static int TranslateKey(WinGuiSeat *wgs, UINT message, WPARAM wParam,
             return 0;
         }
         if (left_alt && wParam == VK_F4 &&
-            conf_get_bool(wgs->conf, CONF_alt_f4)) {
+            gui_prefs_get()->alt_f4) {
             return -1;
         }
         if (left_alt && wParam == VK_SPACE &&
-            conf_get_bool(wgs->conf, CONF_alt_space)) {
+            gui_prefs_get()->alt_space) {
             SendMessage(wgs->term_hwnd, WM_SYSCOMMAND, SC_KEYMENU, 0);
             return -1;
         }
         if (left_alt && wParam == VK_RETURN &&
-            conf_get_bool(wgs->conf, CONF_fullscreenonaltenter) &&
+            gui_prefs_get()->fullscreen_on_alt_enter &&
             (conf_get_int(wgs->conf, CONF_resize_action) != RESIZE_DISABLED)) {
             if ((HIWORD(lParam) & (KF_UP | KF_REPEAT)) != KF_REPEAT)
                 flip_full_screen(wgs);
@@ -11605,7 +11600,7 @@ static int TranslateKey(WinGuiSeat *wgs, UINT message, WPARAM wParam,
      * we return -1, which means Windows will give the keystroke
      * its default handling (i.e. bring up the System menu).
      */
-    if (wParam == VK_MENU && !conf_get_bool(wgs->conf, CONF_alt_only))
+    if (wParam == VK_MENU && !gui_prefs_get()->alt_only)
         return 0;
 
     return -1;
@@ -12501,7 +12496,7 @@ static void wintw_move(TermWin *tw, int x, int y)
 static void wintw_set_zorder(TermWin *tw, bool top)
 {
     WinGuiSeat *wgs = container_of(tw, WinGuiSeat, termwin);
-    if (conf_get_bool(wgs->conf, CONF_alwaysontop))
+    if (gui_prefs_get()->always_on_top)
         return;                        /* ignore */
     SetWindowPos(wgs->term_hwnd, top ? HWND_TOP : HWND_BOTTOM, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE);

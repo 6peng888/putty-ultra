@@ -2604,10 +2604,11 @@ void setup_config_box(struct controlbox *b, bool midsession,
                   conf_checkbox_handler,
                   I(CHECKBOX_INVERT | CONF_win_name_always));
 
-    s = ctrl_getset(b, "Window/Behaviour", "main", NULL);
-    ctrl_checkbox(s, "Warn before closing window", 'w',
-                  HELPCTX(behaviour_closewarn),
-                  conf_checkbox_handler, I(CONF_warn_on_close));
+    /*
+     * "Warn before closing window" and the other window behaviour
+     * options are application-wide preferences now, configured in the
+     * Preferences dialogue.
+     */
 
     /*
      * The Window/Translation panel.

@@ -872,7 +872,7 @@ bool do_config(Conf *conf)
     setup_config_box(pds->ctrlbox, false, 0, 0);
     win_setup_config_box(pds->ctrlbox, &pds->dp->hwnd, has_help(), false, 0);
 
-    pds->dp->wintitle = dupprintf("%s Configuration", appname);
+    pds->dp->wintitle = dupstr("Session Configuration");
     pds->dp->data = conf;
 
     dlg_auto_set_fixed_pitch_flag(pds->dp);
@@ -904,7 +904,7 @@ bool do_reconfig(HWND hwnd, Conf *conf, int protcfginfo)
     win_setup_config_box(pds->ctrlbox, &pds->dp->hwnd, has_help(),
                          true, protocol);
 
-    pds->dp->wintitle = dupprintf("%s Reconfiguration", appname);
+    pds->dp->wintitle = dupstr("Session Configuration");
     pds->dp->data = conf;
 
     dlg_auto_set_fixed_pitch_flag(pds->dp);
@@ -1039,95 +1039,187 @@ const struct gui_prefs *gui_prefs_get(void)
 }
 
 /*
- * Set a dialogue item's text, or a window's title, from one of our
- * strings: the translation if there is one, else the English original.
- * The table is UTF-8, so a translated string has to go through the
- * wide-character API to be displayed.
+ * The Preferences dialogue. It is built with the same portable dialog
+ * system as the session configuration box, so it shares the same
+ * left-hand category tree and right-hand panel layout, and global
+ * options can be grouped under the same paths as their session-level
+ * counterparts (e.g. "Window/Behaviour").
  */
-static void dlg_set_text_i18n(HWND hwnd, int id, const char *text)
+
+struct prefs_dialog_ctx {
+    struct gui_prefs edited;
+    bool saved;
+};
+
+enum {
+    PREF_KEY_CTRL_DIGIT_SWITCH,
+    PREF_KEY_CTRL_SHIFT_W_CLOSE,
+    PREF_KEY_BATCH_INPUT_SEND_CTRL_ENTER,
+    PREF_KEY_OPEN_MAIN_WINDOW,
+    PREF_KEY_WARN_ON_CLOSE,
+    PREF_KEY_ALT_F4,
+    PREF_KEY_ALT_SPACE,
+    PREF_KEY_ALT_ONLY,
+    PREF_KEY_ALWAYS_ON_TOP,
+    PREF_KEY_FULLSCREEN_ON_ALT_ENTER,
+};
+
+static bool *prefs_bool_field(struct gui_prefs *p, int key)
 {
-    wchar_t *wtext = i18n_lookup_w(text);
-    if (wtext) {
-        SetDlgItemTextW(hwnd, id, wtext);
-        sfree(wtext);
-    } else {
-        SetDlgItemText(hwnd, id, text);
+    switch (key) {
+      case PREF_KEY_CTRL_DIGIT_SWITCH:
+        return &p->ctrl_digit_switch;
+      case PREF_KEY_CTRL_SHIFT_W_CLOSE:
+        return &p->ctrl_shift_w_close;
+      case PREF_KEY_BATCH_INPUT_SEND_CTRL_ENTER:
+        return &p->batch_input_send_ctrl_enter;
+      case PREF_KEY_OPEN_MAIN_WINDOW:
+        return &p->open_main_window;
+      case PREF_KEY_WARN_ON_CLOSE:
+        return &p->warn_on_close;
+      case PREF_KEY_ALT_F4:
+        return &p->alt_f4;
+      case PREF_KEY_ALT_SPACE:
+        return &p->alt_space;
+      case PREF_KEY_ALT_ONLY:
+        return &p->alt_only;
+      case PREF_KEY_ALWAYS_ON_TOP:
+        return &p->always_on_top;
+      case PREF_KEY_FULLSCREEN_ON_ALT_ENTER:
+        return &p->fullscreen_on_alt_enter;
+      default:
+        return NULL;
     }
 }
 
-static void dlg_set_title_i18n(HWND hwnd, const char *text)
+static void prefs_checkbox_handler(dlgcontrol *ctrl, dlgparam *dlg,
+                                   void *data, int event)
 {
-    wchar_t *wtext = i18n_lookup_w(text);
-    if (wtext) {
-        SetWindowTextW(hwnd, wtext);
-        sfree(wtext);
+    struct prefs_dialog_ctx *ctx = (struct prefs_dialog_ctx *)data;
+    bool *field = prefs_bool_field(&ctx->edited, ctrl->context.i);
+
+    if (!field)
+        return;
+    if (event == EVENT_REFRESH)
+        dlg_checkbox_set(ctrl, dlg, *field);
+    else if (event == EVENT_VALCHANGE)
+        *field = dlg_checkbox_get(ctrl, dlg);
+}
+
+static void prefs_action_handler(dlgcontrol *ctrl, dlgparam *dlg,
+                                 void *data, int event)
+{
+    struct prefs_dialog_ctx *ctx = (struct prefs_dialog_ctx *)data;
+
+    if (event != EVENT_ACTION)
+        return;
+    if (ctrl->button.iscancel) {
+        dlg_end(dlg, 0);
     } else {
-        SetWindowText(hwnd, text);
+        ctx->saved = true;
+        dlg_end(dlg, 1);
     }
 }
 
-static INT_PTR CALLBACK PrefsProc(HWND hwnd, UINT msg,
-                                  WPARAM wParam, LPARAM lParam)
+static void setup_prefs_box(struct controlbox *b)
 {
-    switch (msg) {
-      case WM_INITDIALOG:
-        dlg_set_title_i18n(hwnd, "PuTTY Preferences");
-        dlg_set_text_i18n(hwnd, IDC_PREF_CTRLDIGIT,
-                          "Ctrl+1 .. Ctrl+9 switch to the tab with that number");
-        dlg_set_text_i18n(hwnd, IDC_PREF_CTRLSHIFTW,
-                          "Ctrl+Shift+W closes the active tab");
-        dlg_set_text_i18n(hwnd, IDC_PREF_BATCH_CTRLENTER,
-                          "Send batch input with Ctrl+Enter (otherwise "
-                          "with Enter)");
-        dlg_set_text_i18n(hwnd, IDC_PREF_OPENMAIN,
-                          "Open the main window by default instead of the "
-                          "configuration box");
-        CheckDlgButton(hwnd, IDC_PREF_CTRLDIGIT,
-                       prefs.ctrl_digit_switch ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(hwnd, IDC_PREF_CTRLSHIFTW,
-                       prefs.ctrl_shift_w_close ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(hwnd, IDC_PREF_BATCH_CTRLENTER,
-                       prefs.batch_input_send_ctrl_enter ?
-                       BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(hwnd, IDC_PREF_OPENMAIN,
-                       prefs.open_main_window ? BST_CHECKED : BST_UNCHECKED);
-        return 1;
+    struct controlset *s;
+    dlgcontrol *c;
+    char *str;
 
-      case WM_COMMAND:
-        switch (LOWORD(wParam)) {
-          case IDOK:
-            prefs.ctrl_digit_switch =
-                (IsDlgButtonChecked(hwnd, IDC_PREF_CTRLDIGIT) == BST_CHECKED);
-            prefs.ctrl_shift_w_close =
-                (IsDlgButtonChecked(hwnd, IDC_PREF_CTRLSHIFTW) == BST_CHECKED);
-            prefs.batch_input_send_ctrl_enter =
-                (IsDlgButtonChecked(hwnd, IDC_PREF_BATCH_CTRLENTER) ==
-                 BST_CHECKED);
-            prefs.open_main_window =
-                (IsDlgButtonChecked(hwnd, IDC_PREF_OPENMAIN) == BST_CHECKED);
-            gui_prefs_save(&prefs);
-            EndDialog(hwnd, 1);
-            return 0;
-          case IDCANCEL:
-            EndDialog(hwnd, 0);
-            return 0;
-        }
-        return 0;
+    /* The standard bottom panel: OK and Cancel. */
+    s = ctrl_getset(b, "", "", "");
+    ctrl_columns(s, 5, 20, 20, 20, 20, 20);
+    c = ctrl_pushbutton(s, "OK", NO_SHORTCUT, HELPCTX(no_help),
+                        prefs_action_handler, P(NULL));
+    c->button.isdefault = true;
+    c->column = 3;
+    c = ctrl_pushbutton(s, "Cancel", 'c', HELPCTX(no_help),
+                        prefs_action_handler, P(NULL));
+    c->button.iscancel = true;
+    c->column = 4;
 
-      case WM_CLOSE:
-        EndDialog(hwnd, 0);
-        return 0;
-    }
-    return 0;
+    ctrl_settitle(b, "Session", "Options controlling startup behaviour");
+    s = ctrl_getset(b, "Session", "startup", "Startup behaviour");
+    ctrl_checkbox(s,
+                  "Open the main window by default instead of the "
+                  "configuration box", NO_SHORTCUT, HELPCTX(no_help),
+                  prefs_checkbox_handler, I(PREF_KEY_OPEN_MAIN_WINDOW));
+
+    str = dupprintf(i18n_or("Options controlling %s's window"), appname);
+    ctrl_settitle(b, "Window", str);
+    sfree(str);
+
+    s = ctrl_getset(b, "Window", "shortcuts", "Tab shortcuts");
+    ctrl_checkbox(s,
+                  "Ctrl+1 .. Ctrl+9 switch to the tab with that number",
+                  NO_SHORTCUT, HELPCTX(no_help),
+                  prefs_checkbox_handler, I(PREF_KEY_CTRL_DIGIT_SWITCH));
+    ctrl_checkbox(s, "Ctrl+Shift+W closes the active tab", NO_SHORTCUT,
+                  HELPCTX(no_help), prefs_checkbox_handler,
+                  I(PREF_KEY_CTRL_SHIFT_W_CLOSE));
+
+    s = ctrl_getset(b, "Window", "batch", "Batch input");
+    ctrl_checkbox(s,
+                  "Send batch input with Ctrl+Enter (otherwise with Enter)",
+                  NO_SHORTCUT, HELPCTX(no_help),
+                  prefs_checkbox_handler,
+                  I(PREF_KEY_BATCH_INPUT_SEND_CTRL_ENTER));
+
+    str = dupprintf(i18n_or("Configure the behaviour of %s's window"),
+                    appname);
+    ctrl_settitle(b, "Window/Behaviour", str);
+    sfree(str);
+
+    s = ctrl_getset(b, "Window/Behaviour", "main", NULL);
+    ctrl_checkbox(s, "Warn before closing window", NO_SHORTCUT,
+                  HELPCTX(no_help), prefs_checkbox_handler,
+                  I(PREF_KEY_WARN_ON_CLOSE));
+    ctrl_checkbox(s, "Window closes on ALT-F4", NO_SHORTCUT,
+                  HELPCTX(no_help), prefs_checkbox_handler,
+                  I(PREF_KEY_ALT_F4));
+    ctrl_checkbox(s, "System menu appears on ALT-Space", NO_SHORTCUT,
+                  HELPCTX(no_help), prefs_checkbox_handler,
+                  I(PREF_KEY_ALT_SPACE));
+    ctrl_checkbox(s, "System menu appears on ALT alone", NO_SHORTCUT,
+                  HELPCTX(no_help), prefs_checkbox_handler,
+                  I(PREF_KEY_ALT_ONLY));
+    ctrl_checkbox(s, "Ensure window is always on top", NO_SHORTCUT,
+                  HELPCTX(no_help), prefs_checkbox_handler,
+                  I(PREF_KEY_ALWAYS_ON_TOP));
+    ctrl_checkbox(s, "Full screen on Alt-Enter", NO_SHORTCUT,
+                  HELPCTX(no_help), prefs_checkbox_handler,
+                  I(PREF_KEY_FULLSCREEN_ON_ALT_ENTER));
 }
 
 void modal_preferences_box(HWND hwnd)
 {
+    struct prefs_dialog_ctx ctx;
+    PortableDialogStuff *pds;
+    int ret;
+
     gui_prefs_init();
+    ctx.edited = prefs;
+    ctx.saved = false;
+
+    pds = pds_new(2);
+    setup_prefs_box(pds->ctrlbox);
+    pds->dp->wintitle = dupstr("PuTTY Preferences");
+    pds->dp->data = &ctx;
+    pds->dp->shortcuts['g'] = true;     /* the treeview: `Cate&gory' */
+
     EnableWindow(hwnd, 0);
-    DialogBox(hinst, MAKEINTRESOURCE(IDD_PREFS), hwnd, PrefsProc);
+    ret = ShinyDialogBox(hinst, MAKEINTRESOURCE(IDD_MAINBOX), "PuTTYConfigBox",
+                         hwnd, GenericMainDlgProc, pds);
     EnableWindow(hwnd, 1);
     SetActiveWindow(hwnd);
+    pds_free(pds);
+
+    if (ret && ctx.saved) {
+        prefs = ctx.edited;
+        gui_prefs_save(&prefs);
+        win_gui_apply_preferences();
+    }
 }
 
 void gui_prefs_set_batch_input_show(bool show)

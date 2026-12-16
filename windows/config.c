@@ -354,27 +354,11 @@ void win_setup_config_box(struct controlbox *b, HWND *hwndp, bool has_help,
     }
 
     /*
-     * Most of the Window/Behaviour stuff is there to mimic Windows
-     * conventions which PuTTY can optionally disregard. Hence,
-     * most of these options are Windows-specific.
+     * The Window/Behaviour options that used to live here (ALT-F4,
+     * ALT-Space, ALT alone, always on top, Alt+Enter full screen) are
+     * now application-wide preferences, configured in the Preferences
+     * dialogue instead of per session.
      */
-    s = ctrl_getset(b, "Window/Behaviour", "main", NULL);
-    ctrl_checkbox(s, "Window closes on ALT-F4", '4',
-                  HELPCTX(behaviour_altf4),
-                  conf_checkbox_handler, I(CONF_alt_f4));
-    ctrl_checkbox(s, "System menu appears on ALT-Space", 'y',
-                  HELPCTX(behaviour_altspace),
-                  conf_checkbox_handler, I(CONF_alt_space));
-    ctrl_checkbox(s, "System menu appears on ALT alone", 'l',
-                  HELPCTX(behaviour_altonly),
-                  conf_checkbox_handler, I(CONF_alt_only));
-    ctrl_checkbox(s, "Ensure window is always on top", 'e',
-                  HELPCTX(behaviour_alwaysontop),
-                  conf_checkbox_handler, I(CONF_alwaysontop));
-    ctrl_checkbox(s, "Full screen on Alt-Enter", 'f',
-                  HELPCTX(behaviour_altenter),
-                  conf_checkbox_handler,
-                  I(CONF_fullscreenonaltenter));
 
     /*
      * Windows supports a local-command proxy.

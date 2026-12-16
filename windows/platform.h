@@ -678,6 +678,12 @@ struct gui_prefs {
     bool file_transfer_show;  /* show the left-hand file transfer panel */
     bool tunnel_show;         /* show the tunnel management panel instead */
     bool open_main_window;    /* show the main window instead of the config box */
+    bool warn_on_close;       /* warn before closing a window */
+    bool alt_f4;              /* Alt+F4 closes the window */
+    bool alt_space;           /* Alt+Space opens the system menu */
+    bool alt_only;            /* pressing Alt alone opens the system menu */
+    bool always_on_top;       /* keep the main window always on top */
+    bool fullscreen_on_alt_enter; /* Alt+Enter toggles full screen */
 };
 
 /* Read the stored preferences; called once, before the first menu. */
@@ -685,6 +691,9 @@ void gui_prefs_init(void);
 
 /* The live preferences. Never NULL; a change takes effect at once. */
 const struct gui_prefs *gui_prefs_get(void);
+
+/* Apply preference changes to the main window (e.g. always on top). */
+void win_gui_apply_preferences(void);
 
 /* Show the Preferences dialogue, modal to `hwnd'. */
 void modal_preferences_box(HWND hwnd);
