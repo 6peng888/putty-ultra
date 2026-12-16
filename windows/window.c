@@ -5456,10 +5456,15 @@ static void frame_popup_split_menu(HWND owner)
     build_savedsess_menu_base(sub_tb, IDM_SPLITS_TB_MIN, MENU_SPLITS_MAX);
 
     menu = CreatePopupMenu();
-    menu_add(menu, MF_POPUP | MF_ENABLED, (UINT_PTR)sub_lr,
-             "Split &Left/Right...");
-    menu_add(menu, MF_POPUP | MF_ENABLED, (UINT_PTR)sub_tb,
-             "Split &Top/Bottom...");
+    {
+        DWORD split_flags = (tab_active >= 0 && tab_active < tab_count) ?
+            MF_ENABLED : MF_GRAYED;
+
+        menu_add(menu, MF_POPUP | split_flags, (UINT_PTR)sub_lr,
+                 "Split &Left/Right...");
+        menu_add(menu, MF_POPUP | split_flags, (UINT_PTR)sub_tb,
+                 "Split &Top/Bottom...");
+    }
 
     if (prev_active)
         show_mouseptr(prev_active, true);   /* the menu needs a pointer */
