@@ -127,15 +127,25 @@ set_target_properties(putty PROPERTIES WIN32_EXECUTABLE ON)
 installed_program(putty)
 
 # UI translation data. The files are read at run time from next to the
-# executable, so they can be corrected without rebuilding; this just
-# puts a copy there after each build.
+# executable, so they can be corrected without rebuilding; without a
+# rebuild of putty itself, though, a POST_BUILD rule would not notice
+# an edited translation file, so track each copied file as a build
+# output that depends on its source.
 file(GLOB PUTTY_I18N_FILES "${CMAKE_SOURCE_DIR}/i18n/*.txt")
+set(PUTTY_I18N_OUTPUTS)
 foreach(i18n_file ${PUTTY_I18N_FILES})
   get_filename_component(i18n_name "${i18n_file}" NAME)
-  add_custom_command(TARGET putty POST_BUILD
+  set(i18n_output "${CMAKE_BINARY_DIR}/putty-i18n-${i18n_name}")
+  add_custom_command(
+    OUTPUT "${i18n_output}"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${i18n_file}" "${CMAKE_BINARY_DIR}/putty-i18n-${i18n_name}")
+            "${i18n_file}" "${i18n_output}"
+    DEPENDS "${i18n_file}"
+    COMMENT "Copying ${i18n_name} to putty-i18n-${i18n_name}")
+  list(APPEND PUTTY_I18N_OUTPUTS "${i18n_output}")
 endforeach()
+add_custom_target(putty-i18n ALL DEPENDS ${PUTTY_I18N_OUTPUTS})
+add_dependencies(putty putty-i18n)
 
 add_executable(puttytel
   window.c

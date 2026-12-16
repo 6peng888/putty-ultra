@@ -184,6 +184,7 @@ Serial line=串口线路
 Speed=速度
 Load, save or delete a stored session=载入、保存或删除已存储的会话
 Saved Sessions=已保存的会话
+Saved Sessions (support dir/name)=已保存的会话 (支持 目录/名称)
 Save the current session settings=保存当前会话设置
 Close window on exit:=退出时关闭窗口：
 Always=总是
