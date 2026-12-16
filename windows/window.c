@@ -2801,7 +2801,7 @@ static LRESULT CALLBACK TunnelPanelProc(HWND hwnd, UINT message,
 
         GetClientRect(hwnd, &rc);
         FillRect(hdc, &rc, GetSysColorBrush(COLOR_BTNFACE));
-        if (!g_tunnel_supported) {
+        if (!g_tunnel_supported && g_tunnel_wgs) {
             HFONT oldf = SelectObject(hdc, tab_label_font());
             wchar_t *w = dup_mb_to_wc(CP_UTF8, "不支持");
 
@@ -6586,9 +6586,7 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
          */
         if ((wParam & ~0xF) == IDM_FULLSCREEN ||
             (sc == SC_RESTORE && g_is_full_screen)) {
-            WinGuiSeat *w = frame_current_seat();
-            if (w)
-                flip_full_screen(w);
+            flip_full_screen(frame_current_seat());
             return 0;
         }
 
@@ -6653,6 +6651,14 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
                 SetFocus(prevfocus);
             else if (tab_active >= 0 && tab_active < tab_count)
                 SetFocus(tab_list[tab_active]->term_hwnd);
+            return 0;
+        }
+        if ((wParam & ~0xF) == IDM_SHOWLOG) {
+            showeventlog(tab_frame_hwnd);
+            return 0;
+        }
+        if ((wParam & ~0xF) == IDM_ABOUT) {
+            showabout(tab_frame_hwnd);
             return 0;
         }
         if ((wParam & ~0xF) == IDM_DUPSESS) {
@@ -12549,7 +12555,8 @@ static bool get_monitor_info(WinGuiSeat *wgs, MONITORINFO *mi)
          * placed on a monitor, so use it in preference to the terminal
          * child (which is sized to the frame's client area).
          */
-        HWND hwnd = tab_frame_hwnd ? tab_frame_hwnd : wgs->term_hwnd;
+        HWND hwnd = tab_frame_hwnd ? tab_frame_hwnd :
+            (wgs ? wgs->term_hwnd : NULL);
         mon = p_MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         mi->cbSize = sizeof(*mi);
         p_GetMonitorInfoA(mon, mi);
@@ -12578,11 +12585,10 @@ static bool get_monitor_info(WinGuiSeat *wgs, MONITORINFO *mi)
 static bool frame_corner_hotspot(POINT *pt)
 {
     MONITORINFO mi;
-    WinGuiSeat *w = frame_current_seat();
 
     GetCursorPos(pt);
 
-    if (w && get_monitor_info(w, &mi))
+    if (get_monitor_info(frame_current_seat(), &mi))
         return mi.rcMonitor.left == pt->x && mi.rcMonitor.top == pt->y;
 
     /* No multi-monitor support: the only corner there is is (0,0). */

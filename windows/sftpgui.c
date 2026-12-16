@@ -459,6 +459,7 @@ static bool sg_panel_visible;   /* the user has the function panel shown */
 static int sg_panel_w = SG_PANEL_WIDTH;
 static Backend *sg_active_be;   /* session whose tab is active now */
 static bool sg_active_supported;
+static bool sg_active_session;  /* there is an active session tab */
 static wchar_t *sg_active_label;
 static char *sg_active_sessname;
 static bool sg_root_destroying;
@@ -6172,6 +6173,7 @@ static void sg_set_active(Backend *be, bool supported,
 
     sg_active_be = be;
     sg_active_supported = supported;
+    sg_active_session = (tab_label != NULL);
     if (!sg_active_label || wcscmp(sg_active_label, wl)) {
         sfree(sg_active_label);
         sg_active_label = sg_dupw(wl);
@@ -6313,6 +6315,16 @@ static void sg_root_layout(void)
     for (SftpGui *g = sg_windows; g; g = g->next)
         ShowWindow(g->hwnd, SW_HIDE);
 
+    if (!sg_active_session) {
+        if (sg_root_msg)
+            ShowWindow(sg_root_msg, SW_HIDE);
+        if (sg_root_proto)
+            ShowWindow(sg_root_proto, SW_HIDE);
+        if (sg_root_connect)
+            ShowWindow(sg_root_connect, SW_HIDE);
+        return;
+    }
+
     if (sg_active_supported && sg_active_be) {
         int btn_w = 72;
         int combo_w = 140;
@@ -6357,7 +6369,7 @@ static void sg_root_layout(void)
             ShowWindow(sg_root_connect, SW_HIDE);
         if (sg_root_msg) {
             sg_set_text(sg_root_msg, "不支持");
-            SetWindowPos(sg_root_msg, NULL, inner_x, cy, inner_w, row,
+            SetWindowPos(sg_root_msg, NULL, 0, 0, W, H,
                          SWP_NOZORDER | SWP_NOACTIVATE);
             ShowWindow(sg_root_msg, SW_SHOWNA);
         }
