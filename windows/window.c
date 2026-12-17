@@ -1189,15 +1189,22 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
             if (!(IsWindow(logbox) && IsDialogMessage(logbox, &msg))) {
                 /*
                  * The terminal windows translate their keys themselves,
-                 * so the loop normally never calls TranslateMessage; the
-                 * batch input edit box is an ordinary edit control and
-                 * does need its keystrokes translated into WM_CHAR.
-                 * Enter is left to the edit box's own procedure, which
-                 * either sends the text or inserts a line break.
+                 * so the loop normally never calls TranslateMessage.
+                 * Ordinary edit controls (the batch input box, tunnel
+                 * panel fields, quick input items and so on) do need
+                 * their keystrokes translated into WM_CHAR. Enter is
+                 * left to the edit box's own procedure, which either
+                 * sends the text or inserts a line break.
                  */
-                if (g_batch_edit && msg.hwnd == g_batch_edit &&
-                    msg.message == WM_KEYDOWN && msg.wParam != VK_RETURN)
-                    TranslateMessage(&msg);
+                if (msg.message == WM_KEYDOWN && msg.wParam != VK_RETURN) {
+                    wchar_t cls[16];
+
+                    if ((g_batch_edit && msg.hwnd == g_batch_edit) ||
+                        (GetClassNameW(msg.hwnd, cls,
+                                       sizeof(cls) / sizeof(cls[0])) &&
+                         _wcsicmp(cls, L"Edit") == 0))
+                        TranslateMessage(&msg);
+                }
                 sw_DispatchMessage(&msg);
             }
 
