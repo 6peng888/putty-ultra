@@ -33,10 +33,31 @@ struct ShinyDialogBoxState {
  */
 static THREADLOCAL struct ShinyDialogBoxState *sdb_tempstate;
 static ShinyDialogBoxEventPumpFn sdb_event_pump = NULL;
+static ShinyDialogBoxEventPumpFn sdb_modal_pump_begin = NULL;
+static ShinyDialogBoxEventPumpFn sdb_modal_pump_end = NULL;
 
 void ShinyDialogBoxSetEventPump(ShinyDialogBoxEventPumpFn fn)
 {
     sdb_event_pump = fn;
+}
+
+void ShinyModalPumpSetHooks(ShinyDialogBoxEventPumpFn begin,
+                            ShinyDialogBoxEventPumpFn end)
+{
+    sdb_modal_pump_begin = begin;
+    sdb_modal_pump_end = end;
+}
+
+void ShinyModalPumpBegin(void)
+{
+    if (sdb_modal_pump_begin)
+        sdb_modal_pump_begin();
+}
+
+void ShinyModalPumpEnd(void)
+{
+    if (sdb_modal_pump_end)
+        sdb_modal_pump_end();
 }
 
 static inline struct ShinyDialogBoxState *ShinyDialogGetState(HWND hwnd)

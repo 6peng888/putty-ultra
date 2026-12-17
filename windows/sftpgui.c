@@ -4500,33 +4500,13 @@ static void sg_do_cancel(SftpGui *g)
 /* ----------------------------------------------------------------------
  * Keyboard input for the window's own controls.
  *
- * PuTTY's message loop deliberately never calls TranslateMessage: the
- * terminal window translates keystrokes itself, and keeping the two
- * apart is what lets it tie a character to the key that produced it.
- * The consequence is that no other window in this process ever receives
- * a WM_CHAR, so the path boxes and the in-place name editor have to
- * translate their own WM_KEYDOWN messages, which is what this does.
+ * The main message loop translates WM_KEYDOWN into WM_CHAR for every
+ * standard Edit control (filter boxes, path boxes, the list view's
+ * in-place name editor, and so on). The subclasses below only intercept
+ * the special keys (Return and Escape) that the dialog-like behaviour of
+ * these boxes needs; they must not translate keys themselves or each
+ * character would be delivered twice.
  */
-
-static void sg_type_key(HWND hwnd, WPARAM vk, LPARAM lParam)
-{
-    BYTE state[256];
-    wchar_t buf[8];
-    UINT scancode = (UINT)((lParam >> 16) & 0xFF);
-    int n;
-
-    if (vk == VK_PACKET) {
-        /* An injected Unicode character: the character is in lParam. */
-        SendMessageW(hwnd, WM_CHAR, (WPARAM)(lParam & 0xFFFF), lParam);
-        return;
-    }
-    if (!GetKeyboardState(state))
-        return;
-
-    n = ToUnicode((UINT)vk, scancode, state, buf, lenof(buf), 0);
-    for (int i = 0; i < n; i++)
-        SendMessageW(hwnd, WM_CHAR, (WPARAM)buf[i], lParam);
-}
 
 /* The name editor a list view creates, once we have subclassed it. */
 static WNDPROC sg_label_origproc;
@@ -4535,8 +4515,6 @@ static HWND sg_label_edit;
 static LRESULT CALLBACK sg_label_proc(HWND hwnd, UINT msg, WPARAM wParam,
                                       LPARAM lParam)
 {
-    if (msg == WM_KEYDOWN)
-        sg_type_key(hwnd, wParam, lParam);
     return CallWindowProcW(sg_label_origproc, hwnd, msg, wParam, lParam);
 }
 
@@ -4552,8 +4530,9 @@ static void sg_watch_label_edit(HWND edit)
 /* ----------------------------------------------------------------------
  * The filter boxes above the two lists.
  *
- * Like the path boxes, they need their keys turned into characters by
- * hand, since the message loop never translates any (see sg_type_key).
+ * Their standard Edit behaviour (including character translation) is
+ * supplied by the main message loop; this subclass only adds the
+ * Return/Escape shortcuts.
  */
 
 static WNDPROC sg_filt_origproc;
@@ -4609,7 +4588,6 @@ static LRESULT CALLBACK sg_filt_proc(HWND hwnd, UINT msg, WPARAM wParam,
             }
             return 0;
         }
-        sg_type_key(hwnd, wParam, lParam);
     }
     return CallWindowProcW(sg_filt_origproc, hwnd, msg, wParam, lParam);
 }
@@ -4999,8 +4977,10 @@ static void sg_popup_menu(SftpGui *g, bool is_local, int x, int y)
     sfree(wren);
 
     SetForegroundWindow(g->hwnd);
+    ShinyModalPumpBegin();
     cmd = (int)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                               x, y, 0, g->hwnd, NULL);
+    ShinyModalPumpEnd();
     DestroyMenu(m);
 
     switch (cmd) {
@@ -5068,7 +5048,6 @@ static LRESULT CALLBACK sg_edit_proc(HWND hwnd, UINT msg,
             sg_edit_enter(hwnd);
             return 0;
         }
-        sg_type_key(hwnd, wParam, lParam);
     }
     if (msg == WM_CHAR && (wParam == '\r' || wParam == '\n'))
         return 0;
@@ -5240,8 +5219,10 @@ static void sg_drop_menu(SftpGui *g, bool is_local, int idx)
 
     GetCursorPos(&pt);
     SetForegroundWindow(g->hwnd);
+    ShinyModalPumpBegin();
     cmd = (int)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                               pt.x, pt.y, 0, g->hwnd, NULL);
+    ShinyModalPumpEnd();
     DestroyMenu(m);
 
     if (cmd == 1) {
@@ -6115,9 +6096,9 @@ static LRESULT CALLBACK SgWndProc(HWND hwnd, UINT msg, WPARAM wParam,
 
             if (nm->hwndFrom != g->lcl.list && nm->hwndFrom != g->rmt.list)
                 break;
-            /* Make sure the edit box owns the keyboard and turns the
-             * keys into characters: this window's message loop does not
-             * translate them (see sg_type_key). */
+            /* Make sure the edit box owns the keyboard. Its characters
+             * are translated by the main message loop like any other
+             * Edit control. */
             edit = (HWND)SendMessageW(nm->hwndFrom, LVM_GETEDITCONTROL, 0, 0);
             if (edit) {
                 sg_watch_label_edit(edit);

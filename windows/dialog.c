@@ -932,7 +932,9 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
 void modal_about_box(HWND hwnd)
 {
     EnableWindow(hwnd, 0);
+    ShinyModalPumpBegin();
     DialogBox(hinst, MAKEINTRESOURCE(IDD_ABOUTBOX), hwnd, AboutProc);
+    ShinyModalPumpEnd();
     EnableWindow(hwnd, 1);
     SetActiveWindow(hwnd);
 }
@@ -1085,7 +1087,9 @@ void showeventlog(HWND hwnd)
 
 void showabout(HWND hwnd)
 {
+    ShinyModalPumpBegin();
     DialogBox(hinst, MAKEINTRESOURCE(IDD_ABOUTBOX), hwnd, AboutProc);
+    ShinyModalPumpEnd();
 }
 
 /* ======================================================================
@@ -1341,8 +1345,10 @@ void modal_preferences_box(HWND hwnd)
     pds->dp->shortcuts['g'] = true;     /* the treeview: `Cate&gory' */
 
     EnableWindow(hwnd, 0);
+    ShinyModalPumpBegin();
     ret = ShinyDialogBox(hinst, MAKEINTRESOURCE(IDD_MAINBOX), "PuTTYConfigBox",
                          hwnd, GenericMainDlgProc, pds);
+    ShinyModalPumpEnd();
     EnableWindow(hwnd, 1);
     SetActiveWindow(hwnd);
     pds_free(pds);

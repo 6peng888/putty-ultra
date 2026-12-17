@@ -144,6 +144,12 @@ void ShinyEndDialog(HWND hwnd, int ret);
  * open. May be NULL. */
 typedef void (*ShinyDialogBoxEventPumpFn)(void);
 void ShinyDialogBoxSetEventPump(ShinyDialogBoxEventPumpFn fn);
+/* Hooks used to bracket native modal loops such as DialogBox or
+ * TrackPopupMenu so the front end can keep servicing async work. */
+void ShinyModalPumpSetHooks(ShinyDialogBoxEventPumpFn begin,
+                            ShinyDialogBoxEventPumpFn end);
+void ShinyModalPumpBegin(void);
+void ShinyModalPumpEnd(void);
 
 void centre_window(HWND hwnd);
 

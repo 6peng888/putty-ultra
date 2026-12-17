@@ -791,8 +791,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     setup_gui_timing();
 
     /* Keep asynchronous session and file-transfer work running while
-     * ShinyDialogBox (e.g. the session configuration box) is open. */
+     * ShinyDialogBox (e.g. the session configuration box) or a native
+     * modal loop such as DialogBox or the title bar system menu is
+     * open. */
     ShinyDialogBoxSetEventPump(frame_modal_pump);
+    ShinyModalPumpSetHooks(frame_modal_pump_begin, frame_modal_pump_end);
 
     /*
      * Make sure the local secret key used to encrypt saved passwords
@@ -3460,8 +3463,10 @@ static void open_quick_input_dialog(void)
 
     quick_inputs_load();
     EnableWindow(tab_frame_hwnd, 0);
+    ShinyModalPumpBegin();
     DialogBox(hinst, MAKEINTRESOURCE(IDD_QUICKBOX), tab_frame_hwnd,
               QuickEditProc);
+    ShinyModalPumpEnd();
     EnableWindow(tab_frame_hwnd, 1);
     SetActiveWindow(tab_frame_hwnd);
 
@@ -4727,8 +4732,10 @@ static void open_split_dialog(bool horizontal)
     g_split_horizontal = horizontal;
 
     EnableWindow(tab_frame_hwnd, 0);
+    ShinyModalPumpBegin();
     DialogBox(hinst, MAKEINTRESOURCE(IDD_SPLITBOX), tab_frame_hwnd,
               SplitSelProc);
+    ShinyModalPumpEnd();
     EnableWindow(tab_frame_hwnd, 1);
     SetActiveWindow(tab_frame_hwnd);
 
@@ -5904,6 +5911,14 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         frame_modal_pump();
         return 0;
 
+      case WM_ENTERMENULOOP:
+        frame_modal_pump_begin();
+        return 0;
+
+      case WM_EXITMENULOOP:
+        frame_modal_pump_end();
+        return 0;
+
       case WM_CREATE:
         break;
 
@@ -5931,6 +5946,32 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         mmi->ptMinTrackSize.y = MulDiv(FRAME_MIN_H, dpi, 96);
         return 0;
       }
+
+      case WM_NCRBUTTONDOWN: {
+        /*
+         * Show the title bar's system menu through the same pumped
+         * popup menu helper as the tab strip's menus. DefWindowProc's
+         * own handling enters a modal loop that holds up the main event
+         * loop, freezing session output and file transfers.
+         */
+        HMENU sm = GetSystemMenu(hwnd, false);
+        if (sm) {
+            int x = (int)(short)LOWORD(lParam);
+            int y = (int)(short)HIWORD(lParam);
+            UINT cmd = frame_track_popup_menu(
+                sm,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON |
+                TPM_RETURNCMD,
+                x, y, hwnd);
+            if (cmd)
+                SendMessage(hwnd, WM_SYSCOMMAND, cmd, 0);
+        }
+        return 0;
+      }
+
+      case WM_NCRBUTTONUP:
+        /* Handled on the button-down; swallow the matching release. */
+        return 0;
 
       case WM_NCHITTEST: {
         /*
