@@ -89,6 +89,8 @@
 #define WM_IGNORE_CLIP (WM_APP + 2)
 #define WM_GOT_CLIPDATA (WM_APP + 4)
 #define WM_TAB_RELAYOUT (WM_APP + 9)   /* posted by frame_set_title, see below */
+#define WM_MODAL_PUMP (WM_APP + 10)    /* posted to service callbacks in modal loops */
+#define MODAL_PUMP_TIMER_ID 0x4D50
 
 /* Needed for Chinese support and apparently not always defined. */
 #ifndef VK_PROCESSKEY
@@ -303,6 +305,71 @@ static POINT g_tab_drag_start;          /* where the button went down */
  * item happened to land under the pointer.
  */
 static bool g_plus_pressed = false;
+
+/*
+ * Modal UI (popup menus, configuration dialogs) runs its own Windows
+ * message loop outside the main loop in WinMain. That loop dispatches
+ * window messages but never calls run_toplevel_callbacks(), so session
+ * output and file transfers would freeze until the menu or dialog
+ * closes. While a modal UI is active we keep pumping toplevel callbacks
+ * and handle-wait events from a timer and from posted WM_MODAL_PUMP
+ * messages. Nested modal UI is tracked with a depth counter.
+ */
+static int g_modal_pump_depth = 0;
+static bool g_modal_pump_pumping = false;
+static bool g_modal_pump_posted = false;
+
+static void frame_modal_pump(void)
+{
+    if (g_modal_pump_pumping)
+        return;
+    g_modal_pump_pumping = true;
+
+    while (run_toplevel_callbacks())
+        ;
+
+    {
+        HandleWaitList *hwl = get_handle_wait_list();
+        if (hwl->nhandles > 0) {
+            DWORD n = WaitForMultipleObjects(hwl->nhandles, hwl->handles,
+                                             false, 0);
+            if ((unsigned)(n - WAIT_OBJECT_0) < (unsigned)hwl->nhandles)
+                handle_wait_activate(hwl, n - WAIT_OBJECT_0);
+        }
+        handle_wait_list_free(hwl);
+    }
+
+    while (run_toplevel_callbacks())
+        ;
+
+    g_modal_pump_pumping = false;
+}
+
+static void frame_modal_pump_begin(void)
+{
+    if (g_modal_pump_depth++ == 0 && tab_frame_hwnd)
+        SetTimer(tab_frame_hwnd, MODAL_PUMP_TIMER_ID, 10, NULL);
+}
+
+static void frame_modal_pump_end(void)
+{
+    if (--g_modal_pump_depth == 0) {
+        if (tab_frame_hwnd)
+            KillTimer(tab_frame_hwnd, MODAL_PUMP_TIMER_ID);
+        g_modal_pump_posted = false;
+        frame_modal_pump();
+    }
+}
+
+static UINT frame_track_popup_menu(HMENU menu, UINT flags, int x, int y,
+                                   HWND owner)
+{
+    UINT cmd;
+    frame_modal_pump_begin();
+    cmd = TrackPopupMenu(menu, flags, x, y, 0, owner, NULL);
+    frame_modal_pump_end();
+    return cmd;
+}
 
 /*
  * Full screen is a property of the frame, because the frame is the
@@ -722,6 +789,10 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     init_winfuncs();
 
     setup_gui_timing();
+
+    /* Keep asynchronous session and file-transfer work running while
+     * ShinyDialogBox (e.g. the session configuration box) is open. */
+    ShinyDialogBoxSetEventPump(frame_modal_pump);
 
     /*
      * Make sure the local secret key used to encrypt saved passwords
@@ -5469,9 +5540,10 @@ static void frame_popup_saved_menu(HWND owner)
         GetCursorPos(&pt);
     }
 
-    cmd = TrackPopupMenu(frame_savedsess_menu,
-                         TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
-                         pt.x, pt.y, 0, owner, NULL);
+    cmd = frame_track_popup_menu(
+        frame_savedsess_menu,
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+        pt.x, pt.y, owner);
     if (cmd)
         SendMessage(owner, WM_SYSCOMMAND, cmd, 0);
 }
@@ -5513,10 +5585,10 @@ static void frame_popup_split_menu(HWND owner)
     if (prev_active)
         show_mouseptr(prev_active, true);   /* the menu needs a pointer */
     GetCursorPos(&pt);
-    cmd = TrackPopupMenu(menu,
-                         TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON |
-                         TPM_RETURNCMD,
-                         pt.x, pt.y, 0, owner, NULL);
+    cmd = frame_track_popup_menu(
+        menu,
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+        pt.x, pt.y, owner);
     DestroyMenu(menu);                      /* takes the submenus with it */
 
     if (!cmd)
@@ -5820,6 +5892,18 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
      * embedded NUL byte, leaving just its first character.
      */
     switch (message) {
+      case WM_TIMER:
+        if (wParam == MODAL_PUMP_TIMER_ID) {
+            frame_modal_pump();
+            return 0;
+        }
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+
+      case WM_MODAL_PUMP:
+        g_modal_pump_posted = false;
+        frame_modal_pump();
+        return 0;
+
       case WM_CREATE:
         break;
 
@@ -5929,6 +6013,11 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
          * closing a tab cannot cut off the sessions that are left.
          */
         winselgui_response(message, wParam, lParam);
+        if (message == WM_NETEVENT && g_modal_pump_depth > 0 &&
+            !g_modal_pump_posted) {
+            g_modal_pump_posted = true;
+            PostMessage(hwnd, WM_MODAL_PUMP, 0, 0);
+        }
         return 0;
 
       case WM_TAB_RELAYOUT:
@@ -6402,10 +6491,10 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         }
 
         GetCursorPos(&pt);
-        cmd = TrackPopupMenu(
+        cmd = frame_track_popup_menu(
             frame_tab_menu,
             TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-            pt.x, pt.y, 0, hwnd, NULL);
+            pt.x, pt.y, hwnd);
         if (cmd)
             SendMessage(hwnd, WM_SYSCOMMAND, cmd, 0);
         return 0;
@@ -9427,10 +9516,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
 
             show_mouseptr(wgs, true);    /* make sure pointer is visible */
             GetCursorPos(&cursorpos);
-            TrackPopupMenu(wgs->popup_menus[CTXMENU].menu,
-                           TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
-                           cursorpos.x, cursorpos.y,
-                           0, hwnd, NULL);
+            frame_track_popup_menu(wgs->popup_menus[CTXMENU].menu,
+                                   TPM_LEFTALIGN | TPM_TOPALIGN |
+                                   TPM_RIGHTBUTTON,
+                                   cursorpos.x, cursorpos.y, hwnd);
             break;
         }
         {

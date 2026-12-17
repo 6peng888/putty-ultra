@@ -32,6 +32,12 @@ struct ShinyDialogBoxState {
  * sdb_tempstate as thread-local will protect against that possibility.
  */
 static THREADLOCAL struct ShinyDialogBoxState *sdb_tempstate;
+static ShinyDialogBoxEventPumpFn sdb_event_pump = NULL;
+
+void ShinyDialogBoxSetEventPump(ShinyDialogBoxEventPumpFn fn)
+{
+    sdb_event_pump = fn;
+}
 
 static inline struct ShinyDialogBoxState *ShinyDialogGetState(HWND hwnd)
 {
@@ -88,12 +94,25 @@ int ShinyDialogBox(HINSTANCE hinst, LPCTSTR tmpl, const char *winclass,
     sdb_tempstate = NULL;
 
     MSG msg;
-    int gm;
-    while ((gm = GetMessage(&msg, NULL, 0, 0)) > 0) {
-        if (!state->ended && !IsDialogMessage(hwnd, &msg))
-            DispatchMessage(&msg);
+    int gm = 1;
+    while (!state->ended) {
+        /*
+         * Let the front end service any asynchronous work (network
+         * events, toplevel callbacks, handle waits) that would
+         * otherwise be held up by this modal message loop.
+         */
+        if (sdb_event_pump)
+            sdb_event_pump();
         if (state->ended)
             break;
+
+        gm = GetMessage(&msg, NULL, 0, 0);
+        if (gm <= 0)
+            break;
+        if (!IsDialogMessage(hwnd, &msg))
+            DispatchMessage(&msg);
+        if (sdb_event_pump)
+            sdb_event_pump();
     }
 
     if (gm == 0)

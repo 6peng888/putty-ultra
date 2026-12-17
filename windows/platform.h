@@ -139,6 +139,11 @@ typedef INT_PTR (*ShinyDlgProc)(HWND hwnd, UINT msg, WPARAM wParam,
 int ShinyDialogBox(HINSTANCE hinst, LPCTSTR tmpl, const char *winclass,
                    HWND hwndparent, ShinyDlgProc proc, void *ctx);
 void ShinyEndDialog(HWND hwnd, int ret);
+/* Optional hook called by ShinyDialogBox's modal loop so that a GUI
+ * front end can keep servicing asynchronous work while the dialog is
+ * open. May be NULL. */
+typedef void (*ShinyDialogBoxEventPumpFn)(void);
+void ShinyDialogBoxSetEventPump(ShinyDialogBoxEventPumpFn fn);
 
 void centre_window(HWND hwnd);
 
