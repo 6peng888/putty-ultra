@@ -2520,6 +2520,42 @@ static void tunnel_list_add(const char *key, const char *val)
     sfree(line);
 }
 
+/* Size the listbox's horizontal scroll range so long forwarding entries
+ * can be scrolled into view instead of being clipped. */
+static void tunnel_list_update_extent(void)
+{
+    int count = (int)SendMessageW(g_tun_list, LB_GETCOUNT, 0, 0);
+    int maxw = 0, i;
+    HDC hdc;
+    HFONT oldf;
+
+    if (count == LB_ERR || count < 0)
+        count = 0;
+    hdc = GetDC(g_tun_list);
+    oldf = (HFONT)SelectObject(hdc, tab_label_font());
+    for (i = 0; i < count; i++) {
+        int len = (int)SendMessageW(g_tun_list, LB_GETTEXTLEN, i, 0);
+
+        if (len > 0) {
+            wchar_t *w = snewn(len + 1, wchar_t);
+
+            if (SendMessageW(g_tun_list, LB_GETTEXT, i,
+                             (LPARAM)w) != LB_ERR) {
+                SIZE sz;
+                if (GetTextExtentPoint32W(hdc, w, len, &sz) &&
+                    sz.cx > maxw)
+                    maxw = sz.cx;
+            }
+            sfree(w);
+        }
+    }
+    SelectObject(hdc, oldf);
+    ReleaseDC(g_tun_list, hdc);
+    if (maxw > 0)
+        maxw += tab_scale(8);
+    SendMessageW(g_tun_list, LB_SETHORIZONTALEXTENT, maxw, 0);
+}
+
 /* Fill the panel's controls from the active session's configuration,
  * or hide them and show the "unsupported" placeholder. */
 static void tunnel_panel_refresh_contents(void)
@@ -2562,6 +2598,7 @@ static void tunnel_panel_refresh_contents(void)
              val != NULL;
              val = conf_get_str_strs(wgs->conf, CONF_portfwd, key, &key))
             tunnel_list_add(key, val);
+        tunnel_list_update_extent();
         tunnel_panel_place_controls();
     }
 
