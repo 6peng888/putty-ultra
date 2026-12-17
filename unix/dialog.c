@@ -1133,6 +1133,17 @@ void dlg_error_msg(dlgparam *dp, const char *msg)
 }
 
 /*
+ * The portable config box uses this to confirm discarding unsaved
+ * session edits before loading another session. The GTK dialog layer
+ * is asynchronous, so the simplest faithful implementation is to
+ * proceed without asking.
+ */
+bool dlg_confirm_msg(dlgparam *dp, const char *title, const char *msg)
+{
+    return true;
+}
+
+/*
  * This function signals to the front end that the dialog's
  * processing is completed, and passes an integer value (typically
  * a success status).

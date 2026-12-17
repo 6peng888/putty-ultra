@@ -684,6 +684,8 @@ struct gui_prefs {
     bool alt_only;            /* pressing Alt alone opens the system menu */
     bool always_on_top;       /* keep the main window always on top */
     bool fullscreen_on_alt_enter; /* Alt+Enter toggles full screen */
+    int close_on_exit;        /* FORCE_OFF / FORCE_ON / AUTO: close a window
+                               * when its session exits */
 };
 
 /* Read the stored preferences; called once, before the first menu. */

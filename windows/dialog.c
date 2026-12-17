@@ -528,7 +528,9 @@ enum {
     IDCX_TVSTATIC,
     IDCX_TREEVIEW,
     IDCX_STDBASE,
-    IDCX_PANELBASE = IDCX_STDBASE + 32
+    IDCX_PANELBASE = IDCX_STDBASE + 32,
+    IDCX_LEFTBASE = 3000,
+    IDCX_SAVSTATIC = 3500
 };
 
 struct treeview_faff {
@@ -588,7 +590,18 @@ Filename *dialog_box_demo_screenshot_filename = NULL;
 enum {
     TREE_PANEL, /* things we swap out every time treeview selects a new pane */
     TREE_BASE, /* fixed things at the bottom like OK and Cancel buttons */
+    TREE_LEFT, /* saved-session panel down the left, always visible */
 };
+
+/*
+ * Width in dialog units reserved for the saved-session panel on the
+ * left of the session configuration box. IDD_MAINBOX is correspondingly
+ * wider than it used to be; the category tree and the right-hand panel
+ * are shifted right by this amount when the panel is present.
+ */
+#define LEFT_PANEL_WIDTH 108
+#define LEFT_PANEL_GAP 6
+#define TEMPLATE_WIDTH (300 + LEFT_PANEL_WIDTH + LEFT_PANEL_GAP)
 
 /*
  * This function is the configuration box.
@@ -603,11 +616,60 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
     HWND treeview;
     struct treeview_faff tvfaff;
 
+    /* Whether this dialog has the saved-session panel on the left. */
+    int left_shift = (ctrl_find_path(pds->ctrlbox,
+                                     SESSIONSAVER_PATH, -1) >= 0) ?
+        LEFT_PANEL_WIDTH + LEFT_PANEL_GAP : 0;
+
     switch (msg) {
       case WM_INITDIALOG:
         pds_initdialog_start(pds, hwnd);
 
         pds_create_controls(pds, TREE_BASE, IDCX_STDBASE, 3, 3, 312, "");
+
+        /*
+         * Render the saved-session list into its own persistent
+         * control tree in the left-hand column. It is created once
+         * here and left alone when the category changes.
+         */
+        if (left_shift) {
+            /*
+             * The list's edit box starts at the same top as the
+             * category tree, with the panel's caption drawn above it
+             * at the same height as the category caption.
+             */
+            pds_create_controls(pds, TREE_LEFT, IDCX_LEFTBASE, 3,
+                                TEMPLATE_WIDTH - 6 - LEFT_PANEL_WIDTH, 13,
+                                SESSIONSAVER_PATH);
+            {
+                RECT r;
+                WPARAM font;
+                HWND savstatic;
+                wchar_t *wlabel;
+
+                r.left = 6;
+                r.right = LEFT_PANEL_WIDTH;
+                r.top = 3;
+                r.bottom = r.top + 10;
+                MapDialogRect(hwnd, &r);
+                wlabel = i18n_lookup_w("Saved Sessions");
+                if (wlabel) {
+                    savstatic = CreateWindowExW(
+                        0, L"STATIC", wlabel, WS_CHILD | WS_VISIBLE,
+                        r.left, r.top, r.right - r.left, r.bottom - r.top,
+                        hwnd, (HMENU) IDCX_SAVSTATIC, hinst, NULL);
+                    sfree(wlabel);
+                } else {
+                    savstatic = CreateWindowEx(
+                        0, "STATIC", "Saved Sessions",
+                        WS_CHILD | WS_VISIBLE,
+                        r.left, r.top, r.right - r.left, r.bottom - r.top,
+                        hwnd, (HMENU) IDCX_SAVSTATIC, hinst, NULL);
+                }
+                font = SendMessage(hwnd, WM_GETFONT, 0, 0);
+                SendMessage(savstatic, WM_SETFONT, font, MAKELPARAM(true, 0));
+            }
+        }
 
         SendMessage(hwnd, WM_SETICON, (WPARAM) ICON_BIG,
                     (LPARAM) LoadIcon(hinst, MAKEINTRESOURCE(IDI_CFGICON)));
@@ -622,7 +684,7 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
             WPARAM font;
             HWND tvstatic;
 
-            r.left = 3;
+            r.left = 3 + left_shift;
             r.right = r.left + 95;
             r.top = 3;
             r.bottom = r.top + 10;
@@ -651,10 +713,10 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
             font = SendMessage(hwnd, WM_GETFONT, 0, 0);
             SendMessage(tvstatic, WM_SETFONT, font, MAKELPARAM(true, 0));
 
-            r.left = 3;
+            r.left = 3 + left_shift;
             r.right = r.left + 95;
             r.top = 13;
-            r.bottom = r.top + 293;
+            r.bottom = r.top + 291;
             MapDialogRect(hwnd, &r);
             treeview = CreateWindowEx(WS_EX_CLIENTEDGE, WC_TREEVIEW, "",
                                       WS_CHILD | WS_VISIBLE |
@@ -667,6 +729,28 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
                                       NULL);
             font = SendMessage(hwnd, WM_GETFONT, 0, 0);
             SendMessage(treeview, WM_SETFONT, font, MAKELPARAM(true, 0));
+            if (left_shift) {
+                /*
+                 * The category tree's height and the saved-session
+                 * tree's height are computed from DLU separately, and
+                 * pixel rounding can leave their bottom edges a pixel
+                 * or two apart. Trim the category tree so the two
+                 * bottom edges match exactly.
+                 */
+                HWND savelist = GetDlgItem(hwnd, IDCX_LEFTBASE + 3);
+                if (savelist) {
+                    RECT rl, rt;
+                    GetWindowRect(savelist, &rl);
+                    GetWindowRect(treeview, &rt);
+                    if (rl.bottom != rt.bottom)
+                        SetWindowPos(treeview, NULL, 0, 0,
+                                     rt.right - rt.left,
+                                     (rt.bottom - rt.top) +
+                                     (rl.bottom - rt.bottom),
+                                     SWP_NOMOVE | SWP_NOZORDER |
+                                     SWP_NOACTIVATE);
+                }
+            }
             tvfaff.treeview = treeview;
             memset(tvfaff.lastat, 0, sizeof(tvfaff.lastat));
         }
@@ -686,7 +770,8 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
                 int j;
                 char *c;
 
-                if (!s->pathname[0])
+                if (!s->pathname[0] ||
+                    !strcmp(s->pathname, SESSIONSAVER_PATH))
                     continue;
                 j = path ? ctrl_path_compare(s->pathname, path) : 0;
                 if (j == INT_MAX)
@@ -731,7 +816,7 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
              */
             assert(firstpath);   /* config.c must have given us _something_ */
             pds_create_controls(pds, TREE_PANEL, IDCX_PANELBASE,
-                                100, 3, 13, firstpath);
+                                100 + left_shift, 3, 13, firstpath);
             dlg_refresh(NULL, pds->dp);    /* and set up control values */
         }
 
@@ -775,6 +860,7 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
 
             i = TreeView_GetSelection(((LPNMHDR) lParam)->hwndFrom);
 
+            LockWindowUpdate(hwnd);
             SendMessage (hwnd, WM_SETREDRAW, false, 0);
 
             item.hItem = i;
@@ -802,12 +888,28 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
                 }
             }
             pds_create_controls(pds, TREE_PANEL, IDCX_PANELBASE,
-                                100, 3, 13, (char *)item.lParam);
+                                100 + left_shift, 3, 13,
+                                (char *)item.lParam);
 
             dlg_refresh(NULL, pds->dp);    /* set up control values */
 
             SendMessage (hwnd, WM_SETREDRAW, true, 0);
-            InvalidateRect (hwnd, NULL, true);
+            LockWindowUpdate(NULL);
+            {
+                /*
+                 * Repaint only the right-hand panel, which is what
+                 * changed. Invalidating the whole dialog would paint
+                 * over the category tree and the saved-session list
+                 * on the left as well, making their labels flicker.
+                 */
+                RECT inv;
+                inv.left = 100 + left_shift;
+                inv.right = TEMPLATE_WIDTH - 3;
+                inv.top = 13;
+                inv.bottom = 312;
+                MapDialogRect(hwnd, &inv);
+                InvalidateRect(hwnd, &inv, true);
+            }
 
             SetFocus(((LPNMHDR) lParam)->hwndFrom);     /* ensure focus stays */
             return 0;
@@ -860,7 +962,7 @@ void defuse_showwindow(void)
 bool do_config(Conf *conf)
 {
     bool ret;
-    PortableDialogStuff *pds = pds_new(2);
+    PortableDialogStuff *pds = pds_new(3);
 
     /*
      * Anything queued for a batch open by an earlier configuration box
@@ -892,7 +994,7 @@ bool do_reconfig(HWND hwnd, Conf *conf, int protcfginfo)
     Conf *backup_conf;
     bool ret;
     int protocol;
-    PortableDialogStuff *pds = pds_new(2);
+    PortableDialogStuff *pds = pds_new(3);
 
     backup_conf = conf_copy(conf);
 
@@ -1062,6 +1164,7 @@ enum {
     PREF_KEY_ALT_ONLY,
     PREF_KEY_ALWAYS_ON_TOP,
     PREF_KEY_FULLSCREEN_ON_ALT_ENTER,
+    PREF_KEY_CLOSE_ON_EXIT,
 };
 
 static bool *prefs_bool_field(struct gui_prefs *p, int key)
@@ -1106,6 +1209,28 @@ static void prefs_checkbox_handler(dlgcontrol *ctrl, dlgparam *dlg,
         *field = dlg_checkbox_get(ctrl, dlg);
 }
 
+/*
+ * "Close window on exit", a three-way application-wide preference.
+ * The radio buttons carry FORCE_ON / FORCE_OFF / AUTO in their
+ * button data, matching the values the exit logic compares against.
+ */
+static void prefs_close_on_exit_handler(dlgcontrol *ctrl, dlgparam *dlg,
+                                        void *data, int event)
+{
+    struct prefs_dialog_ctx *ctx = (struct prefs_dialog_ctx *)data;
+    int idx;
+
+    if (event == EVENT_REFRESH) {
+        idx = (ctx->edited.close_on_exit == FORCE_ON ? 0 :
+               ctx->edited.close_on_exit == FORCE_OFF ? 1 : 2);
+        dlg_radiobutton_set(ctrl, dlg, idx);
+    } else if (event == EVENT_VALCHANGE) {
+        idx = dlg_radiobutton_get(ctrl, dlg);
+        ctx->edited.close_on_exit =
+            (idx == 0 ? FORCE_ON : idx == 1 ? FORCE_OFF : AUTO);
+    }
+}
+
 static void prefs_action_handler(dlgcontrol *ctrl, dlgparam *dlg,
                                  void *data, int event)
 {
@@ -1145,6 +1270,13 @@ static void setup_prefs_box(struct controlbox *b)
                   "Open the main window by default instead of the "
                   "configuration box", NO_SHORTCUT, HELPCTX(no_help),
                   prefs_checkbox_handler, I(PREF_KEY_OPEN_MAIN_WINDOW));
+
+    ctrl_radiobuttons(s, "Close tab on exit:", 'x', 3,
+                      HELPCTX(no_help),
+                      prefs_close_on_exit_handler, P(NULL),
+                      "Always", I(FORCE_ON),
+                      "Never", I(FORCE_OFF),
+                      "Only on clean exit", I(AUTO));
 
     str = dupprintf(i18n_or("Options controlling %s's window"), appname);
     ctrl_settitle(b, "Window", str);
@@ -1202,7 +1334,7 @@ void modal_preferences_box(HWND hwnd)
     ctx.edited = prefs;
     ctx.saved = false;
 
-    pds = pds_new(2);
+    pds = pds_new(3);
     setup_prefs_box(pds->ctrlbox);
     pds->dp->wintitle = dupstr("PuTTY Preferences");
     pds->dp->data = &ctx;

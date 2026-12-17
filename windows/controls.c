@@ -1453,7 +1453,7 @@ void treebox(struct ctlpos *cp, const char *stext,
     r.bottom = TREEHEIGHT + (lines - 1) * TREEINCREMENT;
     cp->ypos += r.bottom + GAPBETWEEN;
     doctl(cp, r, WC_TREEVIEW,
-          WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+          WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL |
           TVS_HASLINES | TVS_LINESATROOT | TVS_HASBUTTONS |
           TVS_SHOWSELALWAYS,
           WS_EX_CLIENTEDGE, "", lid);
@@ -3625,7 +3625,17 @@ static bool treebox_context_menu(struct dlgparam *dp, dlgcontrol *ctrl,
         !(ht.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT)))
         return false;
 
-    TreeView_SelectItem(tv, ht.hItem);
+    /*
+     * Select the item under the cursor without letting that look like
+     * the user clicking a session (which would load it before the
+     * menu has even appeared).
+     */
+    {
+        bool was_rebuilding = tree_rebuilding;
+        tree_rebuilding = true;
+        TreeView_SelectItem(tv, ht.hItem);
+        tree_rebuilding = was_rebuilding;
+    }
     index = tree_index_of_item(tv, ht.hItem);
     is_folder = index < 0;
 
@@ -3739,7 +3749,23 @@ bool winctrl_handle_notify(struct dlgparam *dp, WPARAM wParam, LPARAM lParam)
         break;
 
       case TVN_SELCHANGED:
-        ctrl->handler(ctrl, dp, dp->data, EVENT_SELCHANGE);
+        /*
+         * Changes caused by our own rebuilding or programmatic
+         * selection (e.g. while the user types a session name) are
+         * not clicks on a session, so don't report them.
+         */
+        if (!tree_rebuilding) {
+            /*
+             * Clicking a session loads it and refreshes the settings
+             * controls. Lock drawing on the dialog while that runs,
+             * then let only the controls whose contents actually
+             * changed repaint: the dialog background and the static
+             * labels are never invalidated, so they do not flicker.
+             */
+            LockWindowUpdate(dp->hwnd);
+            ctrl->handler(ctrl, dp, dp->data, EVENT_SELCHANGE);
+            LockWindowUpdate(NULL);
+        }
         break;
 
       case TVN_BEGINDRAG: {
@@ -4354,6 +4380,20 @@ void dlg_error_msg(dlgparam *dp, const char *msg)
     MessageBox(dp->hwnd, msg,
                dp->errtitle ? dp->errtitle : NULL,
                MB_OK | MB_ICONERROR);
+}
+
+bool dlg_confirm_msg(dlgparam *dp, const char *title, const char *msg)
+{
+    const char *tr_msg = i18n_or(msg);
+    const char *tr_title = title ? i18n_or(title) : NULL;
+    wchar_t *wmsg = dup_mb_to_wc(CP_UTF8, tr_msg);
+    wchar_t *wtitle = tr_title ? dup_mb_to_wc(CP_UTF8, tr_title) : NULL;
+    int r = MessageBoxW(dp->hwnd, wmsg, wtitle,
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+
+    sfree(wmsg);
+    sfree(wtitle);
+    return r == IDYES;
 }
 
 /*

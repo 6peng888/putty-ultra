@@ -108,6 +108,17 @@ void conf_checkbox_handler(dlgcontrol *ctrl, dlgparam *dlg,
 const struct conf_editbox_handler_type conf_editbox_str = {.type = EDIT_STR};
 const struct conf_editbox_handler_type conf_editbox_int = {.type = EDIT_INT};
 
+/*
+ * True while we are loading a value into an edit box during
+ * EVENT_REFRESH. Filling the control in makes Windows send an
+ * EN_CHANGE notification straight back to us, which would otherwise be
+ * misread as the user editing the field and write the value back into
+ * Conf. For the UTF-8-capable string options that write-back also
+ * flips their internal encoding flag, which was enough to make a
+ * freshly-visited panel look like it had unsaved edits.
+ */
+static bool conf_editbox_refreshing = false;
+
 void conf_editbox_handler(dlgcontrol *ctrl, dlgparam *dlg,
                           void *data, int event)
 {
@@ -123,14 +134,19 @@ void conf_editbox_handler(dlgcontrol *ctrl, dlgparam *dlg,
 
     if (type->type == EDIT_STR) {
         if (event == EVENT_REFRESH) {
-            bool utf8;
+            bool utf8, was_refreshing = conf_editbox_refreshing;
             char *field = conf_get_str_ambi(conf, key, &utf8);
+            conf_editbox_refreshing = true;
             if (utf8)
                 dlg_editbox_set_utf8(ctrl, dlg, field);
             else
                 dlg_editbox_set(ctrl, dlg, field);
+            conf_editbox_refreshing = was_refreshing;
         } else if (event == EVENT_VALCHANGE) {
-            char *field = dlg_editbox_get_utf8(ctrl, dlg);
+            char *field;
+            if (conf_editbox_refreshing)
+                return;
+            field = dlg_editbox_get_utf8(ctrl, dlg);
             if (!conf_try_set_utf8(conf, key, field)) {
                 sfree(field);
                 field = dlg_editbox_get(ctrl, dlg);
@@ -141,14 +157,20 @@ void conf_editbox_handler(dlgcontrol *ctrl, dlgparam *dlg,
     } else {
         if (event == EVENT_REFRESH) {
             char str[80];
+            bool was_refreshing = conf_editbox_refreshing;
             int value = conf_get_int(conf, key);
             if (type->type == EDIT_INT)
                 sprintf(str, "%d", value);
             else
                 sprintf(str, "%g", (double)value / type->denominator);
+            conf_editbox_refreshing = true;
             dlg_editbox_set(ctrl, dlg, str);
+            conf_editbox_refreshing = was_refreshing;
         } else if (event == EVENT_VALCHANGE) {
-            char *str = dlg_editbox_get(ctrl, dlg);
+            char *str;
+            if (conf_editbox_refreshing)
+                return;
+            str = dlg_editbox_get(ctrl, dlg);
             if (type->type == EDIT_INT)
                 conf_set_int(conf, key, atoi(str));
             else
@@ -847,13 +869,35 @@ struct sessionsaver_data {
     struct sesslist sesslist;
     bool midsession;
     char *savedsession;     /* the current contents of ssd->editbox */
+    strbuf *loaded_snapshot; /* serialised settings as last loaded/saved, or
+                              * NULL if we have no baseline yet */
+    bool loading;            /* set while we are re-applying settings, to
+                              * suppress the unsaved-changes prompt and the
+                              * list-selection re-entrancy */
+    bool suppress_list_refresh; /* set while loading a session, so the
+                                 * session tree is not torn down and rebuilt
+                                 * under the click that selected it */
+    bool list_built;            /* the session tree has been populated */
+    bool force_list_refresh;    /* rebuild the tree even though it already
+                                 * has contents (after save/delete/rename) */
 };
+
+/* Serialise the whole configuration, so two snapshots can be compared
+ * byte for byte to tell whether the box holds unsaved edits. */
+static strbuf *conf_snapshot(Conf *conf)
+{
+    strbuf *sb = strbuf_new();
+    conf_serialise(BinarySink_UPCAST(sb), conf);
+    return sb;
+}
 
 static void sessionsaver_data_free(void *ssdv)
 {
     struct sessionsaver_data *ssd = (struct sessionsaver_data *)ssdv;
     get_sesslist(&ssd->sesslist, false);
     sfree(ssd->savedsession);
+    if (ssd->loaded_snapshot)
+        strbuf_free(ssd->loaded_snapshot);
     sfree(ssd);
 }
 
@@ -878,11 +922,68 @@ static bool load_selected_session(
     ssd->savedsession = dupstr(isdef ? "" : ssd->sesslist.sessions[i]);
     if (maybe_launch)
         *maybe_launch = !isdef;
-    dlg_refresh(NULL, dlg);
+    /* This load is the new baseline for unsaved-changes detection. */
+    if (ssd->loaded_snapshot)
+        strbuf_free(ssd->loaded_snapshot);
+    ssd->loaded_snapshot = conf_snapshot(conf);
+    {
+        bool was_loading = ssd->loading;
+        bool was_suppress = ssd->suppress_list_refresh;
+        ssd->loading = true;
+        ssd->suppress_list_refresh = true;
+        dlg_refresh(NULL, dlg);
+        ssd->suppress_list_refresh = was_suppress;
+        ssd->loading = was_loading;
+    }
     /* Restore the selection, which might have been clobbered by
      * changing the value of the edit box. */
     dlg_listbox_select(ssd->listbox, dlg, i);
     return true;
+}
+
+/*
+ * Return true if the configuration currently in the box differs from
+ * the snapshot taken when it was last loaded or saved, i.e. the user
+ * has made edits that have not been stored. A snapshot of NULL counts
+ * as "unknown baseline", which we treat as clean so that the very
+ * first interaction doesn't nag before anything has been loaded.
+ */
+static bool sessionsaver_dirty(struct sessionsaver_data *ssd, Conf *conf)
+{
+    strbuf *now;
+    bool dirty;
+
+    if (!ssd->loaded_snapshot)
+        return false;
+    now = conf_snapshot(conf);
+    dirty = (now->len != ssd->loaded_snapshot->len ||
+             memcmp(now->s, ssd->loaded_snapshot->s, now->len) != 0);
+    strbuf_free(now);
+    return dirty;
+}
+
+/*
+ * Ask the user whether to throw away unsaved edits before loading a
+ * different session. Returns true if it is safe to proceed.
+ */
+static bool confirm_discard_changes(struct sessionsaver_data *ssd,
+                                    dlgparam *dlg, Conf *conf)
+{
+    if (ssd->loading || !sessionsaver_dirty(ssd, conf))
+        return true;
+    return dlg_confirm_msg(
+        dlg, appname,
+        "The current settings have unsaved changes.\n"
+        "Discard them and load the selected session?");
+}
+
+static void sessionsaver_refresh_list(struct sessionsaver_data *ssd,
+                                     dlgparam *dlg)
+{
+    bool was = ssd->force_list_refresh;
+    ssd->force_list_refresh = true;
+    dlg_refresh(ssd->listbox, dlg);
+    ssd->force_list_refresh = was;
 }
 
 static void sessionsaver_handler(dlgcontrol *ctrl, dlgparam *dlg,
@@ -893,10 +994,40 @@ static void sessionsaver_handler(dlgcontrol *ctrl, dlgparam *dlg,
         (struct sessionsaver_data *)ctrl->context.p;
 
     if (event == EVENT_REFRESH) {
+        bool was_loading = ssd->loading;
+        /*
+         * Take the dialog's initial contents as the baseline for
+         * unsaved-changes detection, so that edits made before any
+         * session has been loaded still count.
+         */
+        if (!ssd->loaded_snapshot)
+            ssd->loaded_snapshot = conf_snapshot(conf);
+        /*
+         * Rebuilding the list or resetting the name box changes
+         * selections programmatically; make sure none of that is
+         * mistaken for the user clicking a session.
+         */
+        ssd->loading = true;
         if (ctrl == ssd->editbox) {
             dlg_editbox_set(ctrl, dlg, ssd->savedsession);
         } else if (ctrl == ssd->listbox) {
             int i;
+            if (ssd->suppress_list_refresh) {
+                /* Loading a session: leave the list and its selection
+                 * exactly as the user clicked it. */
+                ssd->loading = was_loading;
+                return;
+            }
+            if (ssd->list_built && !ssd->force_list_refresh) {
+                /*
+                 * The session list only changes when sessions are
+                 * saved, deleted or renamed; a general refresh (such
+                 * as switching category) must not tear the tree down
+                 * and rebuild it, or the session labels flash.
+                 */
+                ssd->loading = was_loading;
+                return;
+            }
             dlg_update_start(ctrl, dlg);
             dlg_listbox_clear(ctrl, dlg);
             /*
@@ -911,7 +1042,9 @@ static void sessionsaver_handler(dlgcontrol *ctrl, dlgparam *dlg,
                 dlg_listbox_addwithid(ctrl, dlg, ssd->sesslist.sessions[i],
                                       i);
             dlg_update_done(ctrl, dlg);
+            ssd->list_built = true;
         }
+        ssd->loading = was_loading;
     } else if (event == EVENT_VALCHANGE) {
         int top, bottom, halfway, i;
         if (ctrl == ssd->editbox) {
@@ -939,33 +1072,34 @@ static void sessionsaver_handler(dlgcontrol *ctrl, dlgparam *dlg,
                  */
                 top = 1;
             }
-            dlg_listbox_select(ssd->listbox, dlg, top);
+            /*
+             * While we are re-applying settings (loading a session
+             * or refreshing the box), do not jog the session tree's
+             * selection just because the name box was reset.
+             */
+            if (!ssd->loading)
+                dlg_listbox_select(ssd->listbox, dlg, top);
         }
     } else if (event == EVENT_ACTION) {
         bool mbl = false;
-        if (!ssd->midsession &&
-            (ctrl == ssd->listbox ||
-             (ssd->loadbutton && ctrl == ssd->loadbutton))) {
+        if (!ssd->midsession && ctrl == ssd->listbox) {
             /*
-             * The user has double-clicked a session, or hit Load.
-             * We must load the selected session, and then
-             * terminate the configuration dialog _if_ there was a
-             * double-click on the list box _and_ that session
-             * contains a hostname.
+             * Double-clicking a session, or choosing Open from its
+             * context menu: reload the selected session (asking first
+             * about unsaved edits) and launch it if it has a hostname.
              */
-            if (load_selected_session(ssd, dlg, conf, &mbl) &&
-                (mbl && ctrl == ssd->listbox && conf_launchable(conf))) {
-                dlg_end(dlg, 1);       /* it's all over, and succeeded */
+            if (confirm_discard_changes(ssd, dlg, conf) &&
+                load_selected_session(ssd, dlg, conf, &mbl) &&
+                mbl && conf_launchable(conf)) {
+                dlg_end(dlg, 1);
             }
         } else if (ctrl == ssd->savebutton) {
-            bool isdef = !strcmp(ssd->savedsession, "Default Settings");
             if (!ssd->savedsession[0]) {
                 /*
                  * With no session name typed in, save to Default
                  * Settings, rather than whatever happens to be
                  * highlighted in the list box.
                  */
-                isdef = true;
                 sfree(ssd->savedsession);
                 ssd->savedsession = dupstr("");
             }
@@ -985,12 +1119,16 @@ static void sessionsaver_handler(dlgcontrol *ctrl, dlgparam *dlg,
                      */
                     settings_remember_loaded_session_name(
                         ssd->savedsession);
+                    /* The saved settings are now the baseline. */
+                    if (ssd->loaded_snapshot)
+                        strbuf_free(ssd->loaded_snapshot);
+                    ssd->loaded_snapshot = conf_snapshot(conf);
                 }
             }
             get_sesslist(&ssd->sesslist, false);
             get_sesslist(&ssd->sesslist, true);
             dlg_refresh(ssd->editbox, dlg);
-            dlg_refresh(ssd->listbox, dlg);
+            sessionsaver_refresh_list(ssd, dlg);
         } else if (!ssd->midsession &&
                    ssd->delbutton && ctrl == ssd->delbutton) {
             int i = dlg_listbox_index(ssd->listbox, dlg);
@@ -1000,7 +1138,7 @@ static void sessionsaver_handler(dlgcontrol *ctrl, dlgparam *dlg,
                 del_settings(ssd->sesslist.sessions[i]);
                 get_sesslist(&ssd->sesslist, false);
                 get_sesslist(&ssd->sesslist, true);
-                dlg_refresh(ssd->listbox, dlg);
+                sessionsaver_refresh_list(ssd, dlg);
             }
         } else if (ctrl == ssd->okbutton) {
             if (ssd->midsession) {
@@ -1009,14 +1147,12 @@ static void sessionsaver_handler(dlgcontrol *ctrl, dlgparam *dlg,
                 return;
             }
             /*
-             * Annoying special case. If the `Open' button is
-             * pressed while no host name is currently set, _and_
-             * the session list previously had the focus, _and_
-             * there was a session selected in that which had a
-             * valid host name in it, then load it and go.
+             * If no host name is set but a session is selected, load
+             * that session and go.
              */
-            if (dlg_last_focused(ctrl, dlg) == ssd->listbox &&
-                !conf_launchable(conf) && dlg_is_visible(ssd->listbox, dlg)) {
+            if (!conf_launchable(conf) &&
+                dlg_last_focused(ctrl, dlg) == ssd->listbox &&
+                dlg_is_visible(ssd->listbox, dlg)) {
                 Conf *conf2 = conf_new();
                 bool mbl = false;
                 if (!load_selected_session(ssd, dlg, conf2, &mbl)) {
@@ -1045,6 +1181,30 @@ static void sessionsaver_handler(dlgcontrol *ctrl, dlgparam *dlg,
                 dlg_beep(dlg);
         } else if (ctrl == ssd->cancelbutton) {
             dlg_end(dlg, 0);
+        }
+    } else if (event == EVENT_SELCHANGE) {
+        /*
+         * Clicking a session in the tree loads it straight away, so
+         * there is no separate `Load' button. Ask before discarding
+         * any unsaved edits to the settings currently shown. Clicking
+         * a folder (which has no session index) does nothing.
+         */
+        if (!ssd->midsession && ctrl == ssd->listbox && !ssd->loading) {
+            int idx = dlg_listbox_index(ssd->listbox, dlg);
+            if (idx < 0)
+                return;                /* a folder, not a session */
+            if (!confirm_discard_changes(ssd, dlg, conf)) {
+                /* Declined: put the highlight back where it was. */
+                int i;
+                for (i = 1; i < ssd->sesslist.nsessions; i++)
+                    if (!strcmp(ssd->savedsession,
+                                ssd->sesslist.sessions[i])) {
+                        dlg_listbox_select(ssd->listbox, dlg, i);
+                        break;
+                    }
+                return;
+            }
+            load_selected_session(ssd, dlg, conf, NULL);
         }
     } else if (event == EVENT_OPEN_FOLDER) {
         /*
@@ -1153,7 +1313,7 @@ static void sessionsaver_handler(dlgcontrol *ctrl, dlgparam *dlg,
 
             get_sesslist(&ssd->sesslist, false);
             get_sesslist(&ssd->sesslist, true);
-            dlg_refresh(ssd->listbox, dlg);
+            sessionsaver_refresh_list(ssd, dlg);
             return;
         }
 
@@ -1212,7 +1372,7 @@ static void sessionsaver_handler(dlgcontrol *ctrl, dlgparam *dlg,
 
         get_sesslist(&ssd->sesslist, false);
         get_sesslist(&ssd->sesslist, true);
-        dlg_refresh(ssd->listbox, dlg);
+        sessionsaver_refresh_list(ssd, dlg);
 
         /* Select the renamed session, wherever it has ended up. */
         for (j = 0; j < ssd->sesslist.nsessions; j++) {
@@ -2081,20 +2241,42 @@ void setup_config_box(struct controlbox *b, bool midsession,
      * Open, Cancel, Apply etc.
      */
     s = ctrl_getset(b, "", "", "");
-    ctrl_columns(s, 5, 20, 20, 20, 20, 20);
+    /*
+     * Eleven narrow columns, so the bottom-row buttons are no wider
+     * than their captions need: About and Preferences at the left,
+     * Delete, Save, Open and Cancel grouped at the right.
+     */
+    ctrl_columns(s, 11, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10);
     ssd->okbutton = ctrl_pushbutton(s,
                                     (midsession ? "Apply" : "Open"),
                                     (char)(midsession ? 'a' : 'o'),
                                     HELPCTX(no_help),
                                     sessionsaver_handler, P(ssd));
     ssd->okbutton->button.isdefault = true;
-    ssd->okbutton->column = 3;
+    ssd->okbutton->column = 9;
     ssd->cancelbutton = ctrl_pushbutton(s, "Cancel", 'c', HELPCTX(no_help),
                                         sessionsaver_handler, P(ssd));
     ssd->cancelbutton->button.iscancel = true;
-    ssd->cancelbutton->column = 4;
-    /* We carefully don't close the 5-column part, so that platform-
-     * specific add-ons can put extra buttons alongside Open and Cancel. */
+    ssd->cancelbutton->column = 10;
+    /*
+     * Save and Delete live in the bottom row rather than beside the
+     * session list. Mid-session we cannot Delete, but Save still makes
+     * sense.
+     */
+    ssd->savebutton = ctrl_pushbutton(s, "Save", NO_SHORTCUT,
+                                      HELPCTX(no_help),
+                                      sessionsaver_handler, P(ssd));
+    ssd->savebutton->column = 8;
+    if (!midsession) {
+        ssd->delbutton = ctrl_pushbutton(s, "Delete", NO_SHORTCUT,
+                                         HELPCTX(no_help),
+                                         sessionsaver_handler, P(ssd));
+        ssd->delbutton->column = 7;
+    } else {
+        ssd->delbutton = NULL;
+    }
+    ssd->loadbutton = NULL;
+    /* Platform-specific add-ons occupy columns 0, 1 and 2 of this row. */
 
     /*
      * The Session panel.
@@ -2172,78 +2354,35 @@ void setup_config_box(struct controlbox *b, bool midsession,
     }
 
     /*
-     * The Load/Save panel is available even in mid-session.
+     * The saved-session list is not part of any category: the Windows
+     * front end renders this controlset in a permanently visible panel
+     * down the left-hand side of the configuration box, under a
+     * reserved pathname. The Save/Delete buttons are in the bottom
+     * row (created above); there is no Load button, because clicking a
+     * session loads it directly.
      */
-    s = ctrl_getset(b, "Session", "savedsessions",
-                    midsession ? "Save the current session settings" :
-                    "Load, save or delete a stored session");
+    /*
+     * An empty box name keeps the platform layout from wrapping this
+     * set in a group box: the left-hand panel is frameless, with the
+     * caption drawn by the front end alongside the category caption.
+     */
+    s = ctrl_getset(b, SESSIONSAVER_PATH, "", NULL);
     get_sesslist(&ssd->sesslist, true);
-    ssd->editbox = ctrl_editbox(s, "Saved Sessions (support dir/name)",
-                                'e', 100,
+    ssd->editbox = ctrl_editbox(s, NULL,
+                                NO_SHORTCUT, 100,
                                 HELPCTX(session_saved),
                                 sessionsaver_handler, P(ssd), P(NULL));
     ssd->editbox->column = 0;
-    /* The edit box and its label span the full panel width, aligning
-     * with the Load/Save/Delete buttons; only the session tree shares
-     * its row with those buttons. */
-    ctrl_columns(s, 2, 75, 25);
     ssd->listbox = ctrl_listbox(s, NULL, NO_SHORTCUT,
                                 HELPCTX(session_saved),
                                 sessionsaver_handler, P(ssd));
     ssd->listbox->column = 0;
-    /*
-     * Show the sessions as a folder hierarchy (a session whose name
+    /* Show the sessions as a folder hierarchy (a session whose name
      * contains '/' is inside the folder named before the slash).
-     *
-     * Make the list tall enough to fill the panel all the way down to
-     * the bottom of the category tree on the left, rather than sizing
-     * it to the number of sessions: a short list left a blank strip
-     * down the right-hand side of the box, which looked untidy and
-     * made the two sides of the dialog fail to line up. Extra sessions
-     * that don't fit simply scroll.
-     *
-     * A mid-session box has no destination group above the list, so
-     * the list has to be correspondingly taller (six list lines' worth)
-     * to reach the same place.
-     */
+     * 25 lines makes the list's bottom line up exactly with the
+     * category tree's bottom edge. */
     ssd->listbox->listbox.tree = true;
-    ssd->listbox->listbox.height = midsession ? 19 : 13;
-    if (!midsession) {
-        ssd->loadbutton = ctrl_pushbutton(s, "Load", 'l',
-                                          HELPCTX(session_saved),
-                                          sessionsaver_handler, P(ssd));
-        ssd->loadbutton->column = 1;
-    } else {
-        /* We can't offer the Load button mid-session, as it would allow the
-         * user to load and subsequently save settings they can't see. (And
-         * also change otherwise immutable settings underfoot; that probably
-         * shouldn't be a problem, but.) */
-        ssd->loadbutton = NULL;
-    }
-    /* "Save" button is permitted mid-session. */
-    ssd->savebutton = ctrl_pushbutton(s, "Save", 'v',
-                                      HELPCTX(session_saved),
-                                      sessionsaver_handler, P(ssd));
-    ssd->savebutton->column = 1;
-    if (!midsession) {
-        ssd->delbutton = ctrl_pushbutton(s, "Delete", 'd',
-                                         HELPCTX(session_saved),
-                                         sessionsaver_handler, P(ssd));
-        ssd->delbutton->column = 1;
-    } else {
-        /* Disable the Delete button mid-session too, for UI consistency. */
-        ssd->delbutton = NULL;
-    }
-    ctrl_columns(s, 1, 100);
-
-    s = ctrl_getset(b, "Session", "otheropts", NULL);
-    ctrl_radiobuttons(s, "Close window on exit:", 'x', 4,
-                      HELPCTX(session_coe),
-                      conf_radiobutton_handler,
-                      I(CONF_close_on_exit),
-                      "Always", I(FORCE_ON),
-                      "Never", I(FORCE_OFF),
-                      "Only on clean exit", I(AUTO));
+    ssd->listbox->listbox.height = 25;
 
     /*
      * The Session/Logging panel.

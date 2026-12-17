@@ -1403,6 +1403,14 @@ static void gui_prefs_set_line(struct gui_prefs *prefs,
     namelen = (size_t)(eq - line);
     value = ((size_t)(eq + 1 - line) < len && eq[1] == '1');
 
+    if (namelen == strlen("close_on_exit") &&
+        !memcmp(line, "close_on_exit", namelen)) {
+        /* Stored as a digit: 0 = never, 1 = always, 2 = only on clean exit. */
+        char c = ((size_t)(eq + 1 - line) < len ? eq[1] : '2');
+        prefs->close_on_exit = (c == '0' ? FORCE_OFF :
+                                c == '1' ? FORCE_ON : AUTO);
+        return;
+    }
     if (namelen == strlen("ctrl_digit_switch") &&
         !memcmp(line, "ctrl_digit_switch", namelen))
         prefs->ctrl_digit_switch = value;
@@ -1467,6 +1475,7 @@ void gui_prefs_load(struct gui_prefs *prefs)
     prefs->alt_only = false;
     prefs->always_on_top = false;
     prefs->fullscreen_on_alt_enter = false;
+    prefs->close_on_exit = AUTO;
 
     sb = read_arrangement_file(GUI_PREFS_FILE);
     if (!sb) {
@@ -1556,6 +1565,9 @@ void gui_prefs_save(const struct gui_prefs *prefs)
     put_fmt(sb, "always_on_top=%d\r\n", prefs->always_on_top ? 1 : 0);
     put_fmt(sb, "fullscreen_on_alt_enter=%d\r\n",
             prefs->fullscreen_on_alt_enter ? 1 : 0);
+    put_fmt(sb, "close_on_exit=%d\r\n",
+            prefs->close_on_exit == FORCE_OFF ? 0 :
+            prefs->close_on_exit == FORCE_ON ? 1 : 2);
     write_arrangement_file(GUI_PREFS_FILE, sb);
     strbuf_free(sb);
 

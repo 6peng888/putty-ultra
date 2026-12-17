@@ -7729,7 +7729,7 @@ static void win_seat_connection_fatal(Seat *seat, const char *msg)
     sfree(title);
     sfree(label);
 
-    if (conf_get_int(wgs->conf, CONF_close_on_exit) == FORCE_ON)
+    if (gui_prefs_get()->close_on_exit == FORCE_ON)
         DestroyWindow(wgs->term_hwnd);  /* close this tab, not the whole app */
     else {
         queue_toplevel_callback(close_session, wgs);
@@ -8674,7 +8674,7 @@ static void exit_callback(void *vctx)
 
     if (!wgs->session_closed &&
         (exitcode = backend_exitcode(wgs->backend)) >= 0) {
-        close_on_exit = conf_get_int(wgs->conf, CONF_close_on_exit);
+        close_on_exit = gui_prefs_get()->close_on_exit;
         /* Abnormal exits will already have set session_closed and taken
          * appropriate action. */
         if (close_on_exit == FORCE_ON ||

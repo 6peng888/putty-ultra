@@ -19,6 +19,14 @@
 
 #define NO_SHORTCUT '\0'
 
+/*
+ * Reserved control-box path for the saved-session list. The Windows
+ * front end renders this controlset in the permanently visible
+ * left-hand panel of the configuration box instead of in the category
+ * tree, so it must not collide with any real category path.
+ */
+#define SESSIONSAVER_PATH "__sessions"
+
 enum {
     CTRL_TEXT,                         /* just a static line of text */
     CTRL_EDITBOX,                      /* label plus edit box */
@@ -675,6 +683,12 @@ bool dlg_is_visible(dlgcontrol *ctrl, dlgparam *dp);
  */
 void dlg_beep(dlgparam *dp);
 void dlg_error_msg(dlgparam *dp, const char *msg);
+/*
+ * Put up a modal yes/no question. Returns true if the user chose
+ * "yes". The platform-independent config box uses this to confirm
+ * discarding unsaved session edits before loading another session.
+ */
+bool dlg_confirm_msg(dlgparam *dp, const char *title, const char *msg);
 /*
  * This function signals to the front end that the dialog's
  * processing is completed, and passes an integer value (typically
