@@ -23,6 +23,16 @@ typedef struct agent_key {
     ptrlen algorithm;
 } agent_key;
 
+typedef struct ssh_local_key {
+    Filename *file;
+    strbuf *public_blob;       /* NULL if it can't be read without
+                                * decrypting the private key */
+    char *algorithm;
+    char *comment;
+    int keytype;
+    bool encrypted;
+} ssh_local_key;
+
 struct ssh2_userauth_state {
     int crState;
 
@@ -79,6 +89,11 @@ struct ssh2_userauth_state {
     agent_key *agent_keys;
     size_t agent_key_index, agent_key_limit;
     ptrlen agent_keyalg;
+    size_t local_keys_len;
+    ssh_local_key *local_keys;
+    size_t local_key_index;
+    ssh2_userkey *local_key_ukey;
+    ptrlen local_keyalg;
     unsigned signflags;
     int len;
     PktOut *pktout;
@@ -197,6 +212,175 @@ void ssh2_userauth_set_transport_layer(PacketProtocolLayer *userauth,
     s->transport_layer = transport;
 }
 
+static void ssh2_userauth_free_userkey(ssh2_userkey *key)
+{
+    if (!key || key == SSH2_WRONG_PASSPHRASE)
+        return;
+    if (key->key)
+        ssh_key_free(key->key);
+    sfree(key->comment);
+    sfree(key);
+}
+
+static void ssh2_userauth_clear_local_ukey(struct ssh2_userauth_state *s)
+{
+    if (s->local_key_ukey) {
+        ssh2_userauth_free_userkey(s->local_key_ukey);
+        s->local_key_ukey = NULL;
+    }
+}
+
+static void ssh2_userauth_free_local_keys(struct ssh2_userauth_state *s)
+{
+    ssh2_userauth_clear_local_ukey(s);
+    if (s->local_keys) {
+        for (size_t i = 0; i < s->local_keys_len; i++) {
+            filename_free(s->local_keys[i].file);
+            if (s->local_keys[i].public_blob)
+                strbuf_free(s->local_keys[i].public_blob);
+            sfree(s->local_keys[i].algorithm);
+            sfree(s->local_keys[i].comment);
+        }
+        sfree(s->local_keys);
+        s->local_keys = NULL;
+        s->local_keys_len = 0;
+    }
+}
+
+static void ssh2_userauth_next_local_key(struct ssh2_userauth_state *s)
+{
+    ssh2_userauth_clear_local_ukey(s);
+    if (s->local_key_index < s->local_keys_len)
+        s->local_key_index++;
+}
+
+static ssh2_userkey *ssh2_userauth_load_local_private_key(
+    const ssh_local_key *lk, const char *passphrase, const char **error)
+{
+    if (lk->keytype == SSH_KEYTYPE_SSH2)
+        return ppk_load_f(lk->file, passphrase, error);
+
+    const char *err = NULL;
+    ssh2_userkey *key = import_ssh2(
+        lk->file, lk->keytype,
+        (char *)(passphrase ? passphrase : ""), &err);
+    if (error)
+        *error = err;
+    return key;
+}
+
+static char *ssh2_userauth_home_dir(void)
+{
+#ifdef _WIN32
+    const char *home = getenv("USERPROFILE");
+    if (!home || !*home)
+        home = getenv("HOME");
+#else
+    const char *home = getenv("HOME");
+#endif
+    return (home && *home) ? dupstr(home) : NULL;
+}
+
+static void ssh2_userauth_load_default_keys(
+    PacketProtocolLayer *ppl, struct ssh2_userauth_state *s)
+{
+    static const char *const keynames[] = {
+        "id_rsa", "id_ecdsa", "id_ed25519", "id_dsa",
+    };
+    char *home = ssh2_userauth_home_dir();
+    if (!home)
+        return;
+
+    for (size_t i = 0; i < lenof(keynames); i++) {
+        char *path = dupcat(home, "/.ssh/", keynames[i]);
+        Filename *file = filename_from_str(path);
+        int type = key_type(file);
+        ssh_local_key lk;
+        bool ok = false;
+
+        memset(&lk, 0, sizeof(lk));
+        lk.file = file;
+        lk.keytype = type;
+
+        if (type == SSH_KEYTYPE_SSH2) {
+            const char *error = NULL;
+            strbuf *blob = strbuf_new();
+            if (ppk_loadpub_f(file, &lk.algorithm,
+                              BinarySink_UPCAST(blob),
+                              &lk.comment, &error)) {
+                lk.public_blob = blob;
+                lk.encrypted = ppk_encrypted_f(file, NULL);
+                ok = true;
+            } else {
+                ppl_logevent("Unable to load public key from \"%s\" (%s)",
+                             path, error ? error : "unknown error");
+                strbuf_free(blob);
+            }
+        } else if (type == SSH_KEYTYPE_OPENSSH_NEW) {
+            const char *error = NULL;
+            strbuf *blob = strbuf_new();
+            if (import_openssh_new_pub(file, &lk.algorithm,
+                                       BinarySink_UPCAST(blob), &error)) {
+                char *comment = NULL;
+                lk.public_blob = blob;
+                lk.encrypted = import_encrypted(file, type, &comment);
+                sfree(comment);
+                lk.comment = dupstr(path);
+                ok = true;
+            } else {
+                ppl_logevent("Unable to load public key from \"%s\" (%s)",
+                             path, error ? error : "unknown error");
+                strbuf_free(blob);
+            }
+        } else if (type == SSH_KEYTYPE_OPENSSH_PEM) {
+            char *comment = NULL;
+            lk.encrypted = import_encrypted(file, type, &comment);
+            sfree(comment);
+            lk.comment = dupstr(path);
+            if (lk.encrypted) {
+                /*
+                 * An old-format encrypted PEM key doesn't expose its
+                 * public half until we've decrypted it, so arrange to
+                 * unlock it on demand when we try it.
+                 */
+                ok = true;
+            } else {
+                const char *error = NULL;
+                ssh2_userkey *key = import_ssh2(file, type, "", &error);
+                if (key && key != SSH2_WRONG_PASSPHRASE) {
+                    lk.algorithm = dupstr(ssh_key_ssh_id(key->key));
+                    lk.public_blob = strbuf_new();
+                    ssh_key_public_blob(
+                        key->key, BinarySink_UPCAST(lk.public_blob));
+                    sfree(lk.comment);
+                    lk.comment = dupstr(key->comment ? key->comment : path);
+                    ssh2_userauth_free_userkey(key);
+                    ok = true;
+                } else {
+                    ppl_logevent("Unable to load standard key \"%s\" (%s)",
+                                 path, error ? error : "unknown error");
+                }
+            }
+        }
+
+        if (ok) {
+            s->local_keys = sresize(s->local_keys, s->local_keys_len + 1,
+                                    ssh_local_key);
+            s->local_keys[s->local_keys_len++] = lk;
+            ppl_logevent("Found standard SSH key \"%s\"", path);
+        } else {
+            filename_free(lk.file);
+            if (lk.public_blob)
+                strbuf_free(lk.public_blob);
+            sfree(lk.algorithm);
+            sfree(lk.comment);
+        }
+        sfree(path);
+    }
+
+    sfree(home);
+}
+
 static void ssh2_userauth_free(PacketProtocolLayer *ppl)
 {
     struct ssh2_userauth_state *s =
@@ -213,6 +397,7 @@ static void ssh2_userauth_free(PacketProtocolLayer *ppl)
         }
         sfree(s->agent_keys);
     }
+    ssh2_userauth_free_local_keys(s);
     sfree(s->agent_response_to_free);
     if (s->auth_agent_query)
         agent_cancel_query(s->auth_agent_query);
@@ -570,6 +755,13 @@ static void ssh2_userauth_process_queue(PacketProtocolLayer *ppl)
     }
 
     /*
+     * If no key file was configured explicitly, look for standard SSH
+     * private keys in ~/.ssh. These are tried before Pageant's keys.
+     */
+    if (filename_is_null(s->keyfile))
+        ssh2_userauth_load_default_keys(ppl, s);
+
+    /*
      * Find out about any keys Pageant has (but if there's a public
      * key configured, filter out all others).
      */
@@ -814,6 +1006,8 @@ static void ssh2_userauth_process_queue(PacketProtocolLayer *ppl)
         s->tried_pubkey_config = false;
         s->kbd_inter_refused = false;
         s->done_agent = false;
+        s->local_key_index = 0;
+        ssh2_userauth_clear_local_ukey(s);
 
         while (1) {
             /*
@@ -1008,7 +1202,330 @@ static void ssh2_userauth_process_queue(PacketProtocolLayer *ppl)
             } else
 #endif /* NO_GSSAPI */
 
-            if (s->can_pubkey && !s->done_agent &&
+            if (s->can_pubkey &&
+                s->local_key_index < s->local_keys_len) {
+
+                /*
+                 * Attempt public-key authentication using a standard
+                 * key file found in ~/.ssh. These take priority over
+                 * keys held by Pageant.
+                 */
+                s->ppl.bpp->pls->actx = SSH2_PKTCTX_PUBLICKEY;
+
+                /*
+                 * If we don't yet have the public half of this key
+                 * (an encrypted old-format OpenSSH PEM key hides it
+                 * inside the encrypted data), unlock it now and keep
+                 * the private key in s->local_key_ukey so that it
+                 * survives the wait for the server's offer response.
+                 */
+                if (!s->local_keys[s->local_key_index].public_blob) {
+                    ssh2_userkey *ukey = NULL; /* not live over crReturn */
+                    while (!ukey) {
+                        const char *error = NULL; /* not live over crReturn */
+                        char *passphrase;         /* not live over crReturn */
+                        bool had_passphrase;      /* not live over crReturn */
+                        bool wrong_passphrase;    /* not live over crReturn */
+
+                        if (s->local_keys[s->local_key_index].encrypted) {
+                            s->cur_prompt = ssh_ppl_new_prompts(&s->ppl);
+                            s->cur_prompt->to_server = false;
+                            s->cur_prompt->from_server = false;
+                            s->cur_prompt->name = dupstr("SSH key passphrase");
+                            add_prompt(
+                                s->cur_prompt,
+                                dupprintf(
+                                    "Passphrase for key \"%s\": ",
+                                    s->local_keys[s->local_key_index].comment),
+                                false);
+                            s->spr = seat_get_userpass_input(
+                                ppl_get_iseat(&s->ppl), s->cur_prompt);
+                            while (s->spr.kind == SPRK_INCOMPLETE) {
+                                crReturnV;
+                                s->spr = seat_get_userpass_input(
+                                    ppl_get_iseat(&s->ppl), s->cur_prompt);
+                            }
+                            if (spr_is_abort(s->spr)) {
+                                free_prompts(s->cur_prompt);
+                                s->cur_prompt = NULL;
+                                ssh_bpp_queue_disconnect(
+                                    s->ppl.bpp,
+                                    "Unable to authenticate",
+                                    SSH2_DISCONNECT_AUTH_CANCELLED_BY_USER);
+                                ssh_spr_close(s->ppl.ssh, s->spr,
+                                              "passphrase prompt");
+                                return;
+                            }
+                            passphrase = prompt_get_result(
+                                s->cur_prompt->prompts[0]);
+                            free_prompts(s->cur_prompt);
+                            s->cur_prompt = NULL;
+                        } else {
+                            passphrase = NULL;
+                        }
+
+                        ukey = ssh2_userauth_load_local_private_key(
+                            &s->local_keys[s->local_key_index],
+                            passphrase, &error);
+                        had_passphrase = (passphrase != NULL);
+                        wrong_passphrase = (ukey == SSH2_WRONG_PASSPHRASE);
+                        if (passphrase) {
+                            /* burn the evidence */
+                            smemclr(passphrase, strlen(passphrase));
+                            sfree(passphrase);
+                        }
+                        if (ukey == SSH2_WRONG_PASSPHRASE || !ukey) {
+                            if (had_passphrase && wrong_passphrase) {
+                                ppl_printf("Wrong passphrase\r\n");
+                                ukey = NULL;
+                                /* and loop again */
+                            } else {
+                                const char *fn = filename_to_str(
+                                    s->local_keys[s->local_key_index].file);
+                                const char *err =
+                                    error ? error : "unknown error";
+                                ppl_logevent("Unable to load private key "
+                                             "\"%s\" (%s)", fn, err);
+                                ppl_printf("Unable to load private key "
+                                           "\"%s\" (%s)\r\n", fn, err);
+                                ukey = NULL;
+                                break;
+                            }
+                        } else {
+                            char *invalid = ssh_key_invalid(ukey->key, 0);
+                            if (invalid) {
+                                const char *fn = filename_to_str(
+                                    s->local_keys[s->local_key_index].file);
+                                ppl_logevent("Cannot use private key \"%s\" "
+                                             "(%s)", fn, invalid);
+                                ppl_printf("Cannot use this private key "
+                                           "(%s)\r\n", invalid);
+                                ssh2_userauth_free_userkey(ukey);
+                                sfree(invalid);
+                                ukey = NULL;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!ukey) {
+                        s->suppress_wait_for_response_packet = true;
+                        ssh2_userauth_next_local_key(s);
+                        continue;
+                    }
+
+                    if (!s->local_keys[s->local_key_index].algorithm)
+                        s->local_keys[s->local_key_index].algorithm =
+                            dupstr(ssh_key_ssh_id(ukey->key));
+                    if (!s->local_keys[s->local_key_index].public_blob) {
+                        s->local_keys[s->local_key_index].public_blob =
+                            strbuf_new();
+                        ssh_key_public_blob(
+                            ukey->key,
+                            BinarySink_UPCAST(
+                                s->local_keys[s->local_key_index].public_blob));
+                    }
+                    s->local_key_ukey = ukey;
+                }
+
+                {
+                    const char *local_alg =
+                        s->local_keys[s->local_key_index].algorithm;
+                    const char *newalg = local_alg;
+                    if (ssh2_userauth_signflags(s, &s->signflags, &newalg))
+                        local_alg = newalg;
+                    s->local_keyalg = ptrlen_from_asciz(local_alg);
+                }
+
+                ppl_logevent("Trying public key \"%s\" from \"%s\"",
+                             s->local_keys[s->local_key_index].comment,
+                             filename_to_str(
+                                 s->local_keys[s->local_key_index].file));
+
+                /* Offer the public key to see if the server accepts it. */
+                s->pktout = ssh_bpp_new_pktout(
+                    s->ppl.bpp, SSH2_MSG_USERAUTH_REQUEST);
+                put_stringz(s->pktout, s->username);
+                put_stringz(s->pktout, s->successor_layer->vt->name);
+                put_stringz(s->pktout, "publickey");    /* method */
+                put_bool(s->pktout, false); /* no signature included */
+                ssh2_userauth_add_alg_and_publickey(
+                    s, s->pktout, s->local_keyalg,
+                    ptrlen_from_strbuf(
+                        s->local_keys[s->local_key_index].public_blob));
+                pq_push(s->ppl.out_pq, s->pktout);
+                s->type = AUTH_TYPE_PUBLICKEY_OFFER_QUIET;
+
+                crMaybeWaitUntilV((pktin = ssh2_userauth_pop(s)) != NULL);
+                if (pktin->type != SSH2_MSG_USERAUTH_PK_OK) {
+                    /*
+                     * Offer refused. Requeue the failure packet for
+                     * the main loop to process, and move on to the
+                     * next key.
+                     */
+                    pq_push_front(s->ppl.in_pq, pktin);
+                    ssh2_userauth_next_local_key(s);
+                } else {
+                    ssh2_userkey *ukey = NULL; /* not live over crReturn */
+
+                    ppl_logevent("Offer of public key accepted");
+                    if (seat_verbose(s->ppl.seat))
+                        ppl_printf("Authenticating with public key \"%s\" "
+                                   "from %s\r\n",
+                                   s->local_keys[s->local_key_index].comment,
+                                   filename_to_str(
+                                       s->local_keys[s->local_key_index].file));
+
+                    if (s->local_key_ukey) {
+                        ukey = s->local_key_ukey;
+                        s->local_key_ukey = NULL;
+                    } else {
+                        ukey = NULL;
+                        while (!ukey) {
+                            const char *error = NULL; /* not live over crReturn */
+                            char *passphrase;         /* not live over crReturn */
+                            bool had_passphrase;      /* not live over crReturn */
+                            bool wrong_passphrase;    /* not live over crReturn */
+
+                            if (s->local_keys[s->local_key_index].encrypted) {
+                                s->cur_prompt = ssh_ppl_new_prompts(&s->ppl);
+                                s->cur_prompt->to_server = false;
+                                s->cur_prompt->from_server = false;
+                                s->cur_prompt->name =
+                                    dupstr("SSH key passphrase");
+                                add_prompt(
+                                    s->cur_prompt,
+                                    dupprintf(
+                                        "Passphrase for key \"%s\": ",
+                                        s->local_keys[s->local_key_index]
+                                        .comment),
+                                    false);
+                                s->spr = seat_get_userpass_input(
+                                    ppl_get_iseat(&s->ppl), s->cur_prompt);
+                                while (s->spr.kind == SPRK_INCOMPLETE) {
+                                    crReturnV;
+                                    s->spr = seat_get_userpass_input(
+                                        ppl_get_iseat(&s->ppl), s->cur_prompt);
+                                }
+                                if (spr_is_abort(s->spr)) {
+                                    free_prompts(s->cur_prompt);
+                                    s->cur_prompt = NULL;
+                                    ssh_bpp_queue_disconnect(
+                                        s->ppl.bpp,
+                                        "Unable to authenticate",
+                                        SSH2_DISCONNECT_AUTH_CANCELLED_BY_USER);
+                                    ssh_spr_close(s->ppl.ssh, s->spr,
+                                                  "passphrase prompt");
+                                    return;
+                                }
+                                passphrase = prompt_get_result(
+                                    s->cur_prompt->prompts[0]);
+                                free_prompts(s->cur_prompt);
+                                s->cur_prompt = NULL;
+                            } else {
+                                passphrase = NULL;
+                            }
+
+                            ukey = ssh2_userauth_load_local_private_key(
+                                &s->local_keys[s->local_key_index],
+                                passphrase, &error);
+                            had_passphrase = (passphrase != NULL);
+                            wrong_passphrase =
+                                (ukey == SSH2_WRONG_PASSPHRASE);
+                            if (passphrase) {
+                                /* burn the evidence */
+                                smemclr(passphrase, strlen(passphrase));
+                                sfree(passphrase);
+                            }
+                            if (ukey == SSH2_WRONG_PASSPHRASE || !ukey) {
+                                if (had_passphrase && wrong_passphrase) {
+                                    ppl_printf("Wrong passphrase\r\n");
+                                    ukey = NULL;
+                                    /* and loop again */
+                                } else {
+                                    const char *fn = filename_to_str(
+                                        s->local_keys[s->local_key_index].file);
+                                    const char *err =
+                                        error ? error : "unknown error";
+                                    ppl_logevent("Unable to load private key "
+                                                 "\"%s\" (%s)", fn, err);
+                                    ppl_printf("Unable to load private key "
+                                               "\"%s\" (%s)\r\n", fn, err);
+                                    ukey = NULL;
+                                    break;
+                                }
+                            } else {
+                                char *invalid = ssh_key_invalid(ukey->key, 0);
+                                if (invalid) {
+                                    const char *fn = filename_to_str(
+                                        s->local_keys[s->local_key_index].file);
+                                    ppl_logevent("Cannot use private key "
+                                                 "\"%s\" (%s)", fn, invalid);
+                                    ppl_printf("Cannot use this private key "
+                                               "(%s)\r\n", invalid);
+                                    ssh2_userauth_free_userkey(ukey);
+                                    sfree(invalid);
+                                    ukey = NULL;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (!ukey) {
+                        s->suppress_wait_for_response_packet = true;
+                        ssh2_userauth_next_local_key(s);
+                        continue;
+                    }
+
+                    {
+                        strbuf *sigdata, *sigblob;
+
+                        s->pktout = ssh_bpp_new_pktout(
+                            s->ppl.bpp, SSH2_MSG_USERAUTH_REQUEST);
+                        put_stringz(s->pktout, s->username);
+                        put_stringz(s->pktout, s->successor_layer->vt->name);
+                        put_stringz(s->pktout, "publickey"); /* method */
+                        put_bool(s->pktout, true); /* signature follows */
+                        ssh2_userauth_add_alg_and_publickey(
+                            s, s->pktout, s->local_keyalg,
+                            ptrlen_from_strbuf(
+                                s->local_keys[s->local_key_index].public_blob));
+
+                        /*
+                         * The data to be signed is:
+                         *
+                         *   string  session-id
+                         *
+                         * followed by everything so far placed in the
+                         * outgoing packet.
+                         */
+                        sigdata = strbuf_new();
+                        ssh2_userauth_add_session_id(s, sigdata);
+                        put_data(sigdata, s->pktout->data + 5,
+                                 s->pktout->length - 5);
+                        sigblob = strbuf_new();
+                        ssh_key_sign(ukey->key, ptrlen_from_strbuf(sigdata),
+                                     s->signflags, BinarySink_UPCAST(sigblob));
+                        strbuf_free(sigdata);
+                        ssh2_userauth_add_sigblob(
+                            s, s->pktout,
+                            ptrlen_from_strbuf(
+                                s->local_keys[s->local_key_index].public_blob),
+                            ptrlen_from_strbuf(sigblob));
+                        strbuf_free(sigblob);
+
+                        pq_push(s->ppl.out_pq, s->pktout);
+                        ppl_logevent("Sent public key signature");
+                        s->type = AUTH_TYPE_PUBLICKEY;
+                        s->is_trivial_auth = false;
+                    }
+
+                    ssh2_userauth_free_userkey(ukey);
+                    ssh2_userauth_next_local_key(s);
+                }
+
+            } else if (s->can_pubkey && !s->done_agent &&
                 s->agent_key_index < s->agent_key_limit) {
 
                 /*

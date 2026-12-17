@@ -37,6 +37,8 @@ add_library(sshclient STATIC
   $<TARGET_OBJECTS:all-backends>
   $<TARGET_OBJECTS:logging>)
 
+target_link_libraries(sshclient PUBLIC keygen)
+
 add_library(sshserver STATIC
   connection1-server.c
   connection2-server.c

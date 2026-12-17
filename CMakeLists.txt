@@ -51,6 +51,7 @@ add_library(network STATIC
 add_library(keygen STATIC
   import.c)
 add_subdirectory(keygen)
+target_link_libraries(keygen PUBLIC crypto utils)
 
 add_library(agent STATIC
   sshpubk.c pageant.c aqsync.c)

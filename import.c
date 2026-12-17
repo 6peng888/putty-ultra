@@ -1110,7 +1110,8 @@ struct openssh_new_key {
         } bcrypt;
     } kdfopts;
     int nkeys, key_wanted;
-    /* This too points to a position within keyblob */
+    /* These point to positions within keyblob */
+    ptrlen pubkey;
     ptrlen private;
 
     strbuf *keyblob;
@@ -1131,6 +1132,7 @@ static struct openssh_new_key *load_openssh_new_key(BinarySource *filesrc,
 
     key = snew(struct openssh_new_key);
     key->keyblob = strbuf_new_nm();
+    key->pubkey = PTRLEN_LITERAL("");
 
     if (!(line = bsgetline(filesrc))) {
         errmsg = "unexpected end of file";
@@ -1267,9 +1269,14 @@ static struct openssh_new_key *load_openssh_new_key(BinarySource *filesrc,
     }
     key->key_wanted = 0;
 
-    /* Read and ignore a string per public key. */
-    for (key_index = 0; key_index < key->nkeys; key_index++)
+    /* Read and ignore a string per public key, keeping the first one
+     * so that callers can find out which key is in the file without
+     * decrypting the private section. */
+    for (key_index = 0; key_index < key->nkeys; key_index++) {
         str = get_string(src);
+        if (key_index == 0)
+            key->pubkey = str;
+    }
 
     /*
      * Now we expect a string containing the encrypted part of the
@@ -1303,6 +1310,56 @@ static struct openssh_new_key *load_openssh_new_key(BinarySource *filesrc,
     }
     if (errmsg_p) *errmsg_p = errmsg;
     return NULL;
+}
+
+/*
+ * Extract the public half of an OpenSSH new-format private key file
+ * without needing its passphrase. The public key blob is stored
+ * outside the encrypted section of the file.
+ */
+bool import_openssh_new_pub(const Filename *filename, char **algorithm,
+                            BinarySink *bs, const char **errmsg_p)
+{
+    LoadedFile *lf = lf_load_keyfile(filename, errmsg_p);
+    const char *errmsg = NULL;
+    struct openssh_new_key *key;
+    bool ok = false;
+
+    if (!lf)
+        return false;
+
+    key = load_openssh_new_key(BinarySource_UPCAST(lf), &errmsg);
+    lf_free(lf);
+    if (!key) {
+        if (errmsg_p)
+            *errmsg_p = errmsg;
+        return false;
+    }
+
+    if (key->pubkey.len == 0) {
+        errmsg = "no public key found in OpenSSH key file";
+        goto cleanup;
+    }
+
+    const ssh_keyalg *alg = pubkey_blob_to_alg(key->pubkey);
+    if (!alg) {
+        errmsg = "unrecognised public key in OpenSSH key file";
+        goto cleanup;
+    }
+
+    if (algorithm)
+        *algorithm = dupstr(alg->ssh_id);
+    put_datapl(bs, key->pubkey);
+    ok = true;
+    errmsg = NULL;
+
+  cleanup:
+    strbuf_free(key->keyblob);
+    smemclr(key, sizeof(*key));
+    sfree(key);
+    if (errmsg_p)
+        *errmsg_p = errmsg;
+    return ok;
 }
 
 static bool openssh_new_encrypted(BinarySource *src)
@@ -1434,6 +1491,7 @@ static ssh2_userkey *openssh_new_read(
     checkint = get_uint32(src);
     if (get_uint32(src) != checkint || get_err(src)) {
         errmsg = "decryption check failed";
+        retval = (key->cipher != ON_E_NONE) ? SSH2_WRONG_PASSPHRASE : NULL;
         goto error;
     }
 
