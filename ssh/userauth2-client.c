@@ -1374,9 +1374,7 @@ static void ssh2_userauth_process_queue(PacketProtocolLayer *ppl)
 
                     ppl_logevent("Offer of public key accepted");
                     if (seat_verbose(s->ppl.seat))
-                        ppl_printf("Authenticating with public key \"%s\" "
-                                   "from %s\r\n",
-                                   s->local_keys[s->local_key_index].comment,
+                        ppl_printf("Authenticating with public key from %s\r\n",
                                    filename_to_str(
                                        s->local_keys[s->local_key_index].file));
 
