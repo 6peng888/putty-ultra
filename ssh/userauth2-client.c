@@ -292,7 +292,11 @@ static void ssh2_userauth_load_default_keys(
         return;
 
     for (size_t i = 0; i < lenof(keynames); i++) {
+#ifdef _WIN32
+        char *path = dupcat(home, "\\.ssh\\", keynames[i]);
+#else
         char *path = dupcat(home, "/.ssh/", keynames[i]);
+#endif
         Filename *file = filename_from_str(path);
         int type = key_type(file);
         ssh_local_key lk;
