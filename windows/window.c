@@ -4141,13 +4141,73 @@ static int frame_side_left(const RECT *fr)
     return frame_side_panel_width(fr);
 }
 
+/* Rectangle of the close button in the left-hand partition's header, or
+ * an empty rectangle when the partition is not on show. */
+static void side_panel_close_rect(const RECT *fr, RECT *out)
+{
+    int w = frame_side_panel_width(fr);
+    int h = side_panel_header_height();
+
+    memset(out, 0, sizeof(*out));
+    if (w <= 0 || fr->bottom <= h)
+        return;
+
+    /*
+     * A compact close box at the right-hand end of the header. It is
+     * sized from a small fraction of the header rather than the full
+     * height, so it reads as a button rather than filling the strip.
+     */
+    {
+        int sz = tab_scale(14);
+
+        if (sz > h - tab_scale(4))
+            sz = h - tab_scale(4);
+        out->right = w - tab_scale(6);
+        out->left = out->right - sz;
+        out->top = (h - sz) / 2;
+        out->bottom = out->top + sz;
+        if (out->left < 0)
+            out->left = 0;
+    }
+}
+
+/* Draw the side panel header's close button into the given rectangle. */
+static void side_panel_close_paint(HDC hdc, const RECT *cr)
+{
+    RECT xr;
+
+    if (cr->right <= cr->left || cr->bottom <= cr->top)
+        return;
+
+    DrawEdge(hdc, (RECT *)cr, EDGE_RAISED, BF_RECT);
+    xr = *cr;
+    InflateRect(&xr, -tab_scale(3), -tab_scale(3));
+    MoveToEx(hdc, xr.left, xr.top, NULL);
+    LineTo(hdc, xr.right, xr.bottom);
+    MoveToEx(hdc, xr.right, xr.top, NULL);
+    LineTo(hdc, xr.left, xr.bottom);
+}
+
+/* True if (mx,my), in frame client coordinates, is on the side panel's
+ * close button. */
+static bool side_panel_close_hit(int mx, int my)
+{
+    RECT fr, cr;
+
+    if (!tab_frame_hwnd)
+        return false;
+    GetClientRect(tab_frame_hwnd, &fr);
+    side_panel_close_rect(&fr, &cr);
+    return cr.right > cr.left && PtInRect(&cr, mpt(mx, my));
+}
+
 /* Draw the strip at the top of the left-hand partition naming the panel
- * currently on show there. */
+ * currently on show there, with a close button at its right-hand end. */
 static void side_panel_header_paint(HDC hdc, const RECT *fr)
 {
     int w = frame_side_panel_width(fr);
     int h = side_panel_header_height();
-    RECT hr, line;
+    RECT hr, line, cr;
     HFONT oldf;
     wchar_t *title;
 
@@ -4157,6 +4217,8 @@ static void side_panel_header_paint(HDC hdc, const RECT *fr)
     hr.top = 0;
     hr.right = w;
     hr.bottom = h;
+
+    side_panel_close_rect(fr, &cr);
 
     oldf = SelectObject(hdc, tab_label_font());
     SetBkMode(hdc, TRANSPARENT);
@@ -4168,10 +4230,16 @@ static void side_panel_header_paint(HDC hdc, const RECT *fr)
                              "Tunnel Management Panel" :
                              "File Transfer Panel");
     if (title) {
-        DrawTextW(hdc, title, -1, &hr,
+        RECT tr = hr;
+
+        /* Keep the caption clear of the close button. */
+        tr.right = cr.left - tab_scale(2);
+        DrawTextW(hdc, title, -1, &tr,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         sfree(title);
     }
+
+    side_panel_close_paint(hdc, &cr);
     SelectObject(hdc, oldf);
 
     line = hr;
@@ -5984,7 +6052,21 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         if (hit == HTCLIENT) {
             POINT p = { (int)(short)LOWORD(lParam),
                         (int)(short)HIWORD(lParam) };
+            RECT fr;
+            int side_w;
+
             ScreenToClient(hwnd, &p);
+            GetClientRect(hwnd, &fr);
+            /*
+             * The left-hand partition's header (and its close button)
+             * lives in the same top strip as the tab bar. It is a
+             * window of its own, so keep it out of the caption area or
+             * its close button would be swallowed as a window drag.
+             */
+            side_w = frame_side_panel_width(&fr);
+            if (side_w > 0 && p.x >= 0 && p.x < side_w)
+                return hit;
+
             if (!g_is_full_screen && p.y >= 0 && p.y < tab_strip_height()) {
                 /*
                  * In full screen the empty strip must not act as a
@@ -6347,6 +6429,20 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
       case WM_LBUTTONDOWN: {
         int mx = (int)(short)LOWORD(lParam);
         int my = (int)(short)HIWORD(lParam);
+
+        /* The side panel header's close button hides the panel. */
+        if (side_panel_close_hit(mx, my)) {
+            if (g_tunnel_visible) {
+                g_tunnel_visible = false;
+                gui_prefs_set_tunnel_show(false);
+                tunnel_panel_layout(frame_current_seat(), NULL);
+            } else {
+                gui_prefs_set_file_transfer_show(false);
+                sftpgui_panel_set_visible(false);
+            }
+            tab_relayout();
+            return 0;
+        }
 
         /*
          * In full screen the frame has no title bar to right-click on,
