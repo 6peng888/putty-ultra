@@ -674,6 +674,55 @@ void static2btn(struct ctlpos *cp, const char *stext, int sid,
 }
 
 /*
+ * Like staticbtn, but three buttons.
+ */
+void static3btn(struct ctlpos *cp, const char *stext, int sid,
+                const char *btext1, int bid1, const char *btext2, int bid2,
+                const char *btext3, int bid3)
+{
+    const int height = (PUSHBTNHEIGHT > STATICHEIGHT ?
+                        PUSHBTNHEIGHT : STATICHEIGHT);
+    RECT r;
+    int lwid, rwid1, rwid2, rwid3, rpos1, rpos2, rpos3;
+
+    rpos1 = GAPBETWEEN + (cp->width + GAPBETWEEN) / 4;
+    rpos2 = GAPBETWEEN + 2 * (cp->width + GAPBETWEEN) / 4;
+    rpos3 = GAPBETWEEN + 3 * (cp->width + GAPBETWEEN) / 4;
+    lwid = rpos1 - 2 * GAPBETWEEN;
+    rwid1 = rpos2 - rpos1 - GAPBETWEEN;
+    rwid2 = rpos3 - rpos2 - GAPBETWEEN;
+    rwid3 = cp->width + GAPBETWEEN - rpos3;
+
+    r.left = GAPBETWEEN;
+    r.top = cp->ypos + (height - STATICHEIGHT) / 2;
+    r.right = lwid;
+    r.bottom = STATICHEIGHT;
+    doctl(cp, r, "STATIC", WS_CHILD | WS_VISIBLE, 0, stext, sid);
+
+    r.left = rpos1;
+    r.top = cp->ypos + (height - PUSHBTNHEIGHT) / 2;
+    r.right = rwid1;
+    r.bottom = PUSHBTNHEIGHT;
+    doctl(cp, r, "BUTTON",
+          BS_NOTIFY | WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+          0, btext1, bid1);
+
+    r.left = rpos2;
+    r.right = rwid2;
+    doctl(cp, r, "BUTTON",
+          BS_NOTIFY | WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+          0, btext2, bid2);
+
+    r.left = rpos3;
+    r.right = rwid3;
+    doctl(cp, r, "BUTTON",
+          BS_NOTIFY | WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+          0, btext3, bid3);
+
+    cp->ypos += height + GAPBETWEEN;
+}
+
+/*
  * An edit control on the right hand side, with a static to its left.
  */
 static void staticedit_internal(struct ctlpos *cp, const char *stext,

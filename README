@@ -22,6 +22,7 @@ PuTTY source code patch README
 16. 改进窗口与连接行为：支持根据系统 DPI 缩放调整界面，处理高 DPI 显示器下的列宽和主题缩放；连接失败的会话保留为可重试的失效标签，而不是导致整个程序退出。
 17. 支持在 About 对话框中显示补丁版本和作者信息，内容可在 putty-ultra.cfg 中配置。
 18. 支持自动读取 ~/.ssh 目录下的标准私钥文件，按以下顺序尝试：`~/.ssh/id_rsa`、`~/.ssh/id_ecdsa`、`~/.ssh/id_ed25519`、`~/.ssh/id_dsa`（兼容 OpenSSH 新/旧格式与 PuTTY PPK 格式），并优先于 Pageant（pageant.exe）中的密钥使用。
+19. puttygen 支持保存标准 ssh key文件。
 
 编译示例
 --------------------------------

@@ -13,6 +13,7 @@
 #include "licence.h"
 #include "security-api.h"
 #include "puttygen-rc.h"
+#include "patchinfo.h"          /* generated from putty-ultra.cfg */
 
 #include <commctrl.h>
 
@@ -525,10 +526,21 @@ static INT_PTR CALLBACK AboutProc(HWND hwnd, UINT msg,
 
         {
             char *buildinfo_text = buildinfo("\r\n");
+            /*
+             * Patch identification line, configured in putty-ultra.cfg
+             * and baked in at build time as patchinfo.h.
+             */
+            char *patched_text;
+            if (PATCH_VERSION[0] && PATCH_AUTHOR[0])
+                patched_text = dupprintf("patched %s by %s\r\n\r\n",
+                                         PATCH_VERSION, PATCH_AUTHOR);
+            else
+                patched_text = dupstr("");
             char *text = dupprintf(
-                "PuTTYgen\r\n\r\n%s\r\n\r\n%s\r\n\r\n%s",
-                ver, buildinfo_text,
+                "PuTTYgen\r\n\r\n%s\r\n\r\n%s%s\r\n\r\n%s",
+                ver, patched_text, buildinfo_text,
                 "\251 " SHORT_COPYRIGHT_DETAILS ". All rights reserved.");
+            sfree(patched_text);
             sfree(buildinfo_text);
             SetDlgItemText(hwnd, 1000, text);
             MakeDlgItemBorderless(hwnd, 1000);
@@ -686,7 +698,7 @@ enum {
     IDC_BOX_ACTIONS,
     IDC_GENSTATIC, IDC_GENERATE,
     IDC_LOADSTATIC, IDC_LOAD,
-    IDC_SAVESTATIC, IDC_SAVE, IDC_SAVEPUB,
+    IDC_SAVESTATIC, IDC_SAVE, IDC_SAVEPUB, IDC_SAVESSH,
     IDC_BOX_PARAMS,
     IDC_TYPESTATIC, IDC_KEYSSH1, IDC_KEYSSH2RSA, IDC_KEYSSH2DSA,
     IDC_KEYSSH2ECDSA, IDC_KEYSSH2EDDSA,
@@ -797,6 +809,7 @@ void ui_set_state(HWND hwnd, struct MainDlgState *state, int status)
         EnableWindow(GetDlgItem(hwnd, IDC_LOAD), 1);
         EnableWindow(GetDlgItem(hwnd, IDC_SAVE), 0);
         EnableWindow(GetDlgItem(hwnd, IDC_SAVEPUB), 0);
+        EnableWindow(GetDlgItem(hwnd, IDC_SAVESSH), 0);
         EnableWindow(GetDlgItem(hwnd, IDC_KEYSSH1), 1);
         EnableWindow(GetDlgItem(hwnd, IDC_KEYSSH2RSA), 1);
         EnableWindow(GetDlgItem(hwnd, IDC_KEYSSH2DSA), 1);
@@ -833,6 +846,7 @@ void ui_set_state(HWND hwnd, struct MainDlgState *state, int status)
         EnableWindow(GetDlgItem(hwnd, IDC_LOAD), 0);
         EnableWindow(GetDlgItem(hwnd, IDC_SAVE), 0);
         EnableWindow(GetDlgItem(hwnd, IDC_SAVEPUB), 0);
+        EnableWindow(GetDlgItem(hwnd, IDC_SAVESSH), 0);
         EnableWindow(GetDlgItem(hwnd, IDC_KEYSSH1), 0);
         EnableWindow(GetDlgItem(hwnd, IDC_KEYSSH2RSA), 0);
         EnableWindow(GetDlgItem(hwnd, IDC_KEYSSH2DSA), 0);
@@ -869,6 +883,7 @@ void ui_set_state(HWND hwnd, struct MainDlgState *state, int status)
         EnableWindow(GetDlgItem(hwnd, IDC_LOAD), 1);
         EnableWindow(GetDlgItem(hwnd, IDC_SAVE), 1);
         EnableWindow(GetDlgItem(hwnd, IDC_SAVEPUB), 1);
+        EnableWindow(GetDlgItem(hwnd, IDC_SAVESSH), 1);
         EnableWindow(GetDlgItem(hwnd, IDC_KEYSSH1), 1);
         EnableWindow(GetDlgItem(hwnd, IDC_KEYSSH2RSA), 1);
         EnableWindow(GetDlgItem(hwnd, IDC_KEYSSH2DSA), 1);
@@ -1476,6 +1491,74 @@ static INT_PTR CertInfoProc(HWND hwnd, UINT msg, WPARAM wParam,
 }
 
 /*
+ * Work out a default filename for saving a standard OpenSSH private
+ * key file. If the user has a home directory containing a .ssh
+ * subdirectory, return "<home>\.ssh\<leafname>"; otherwise just return
+ * the leaf name.
+ */
+static char *get_default_ssh_key_path(const char *leafname)
+{
+    const char *home = getenv("USERPROFILE");
+    char *sshdir;
+    DWORD attrs;
+
+    if (!home || !*home)
+        home = getenv("HOME");
+    if (!home || !*home)
+        return dupstr(leafname);
+
+    sshdir = dupcat(home, "\\.ssh");
+    attrs = GetFileAttributes(sshdir);
+    if (attrs != INVALID_FILE_ATTRIBUTES &&
+        (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        char *ret = dupcat(sshdir, "\\", leafname);
+        sfree(sshdir);
+        return ret;
+    }
+
+    sfree(sshdir);
+    return dupstr(leafname);
+}
+
+/*
+ * Save the currently loaded private key as a standard OpenSSH-format
+ * private key file (i.e. the format OpenSSH itself uses in ~/.ssh),
+ * along with a companion ".pub" public key file. Returns <= 0 on error
+ * in the same way as export_ssh2().
+ */
+static int export_ssh_file(const Filename *filename,
+                           struct MainDlgState *state)
+{
+    int ret = export_ssh2(filename, SSH_KEYTYPE_OPENSSH_NEW,
+                          &state->ssh2key, NULL);
+
+    if (ret > 0) {
+        /*
+         * Also write the matching OpenSSH-format public key to a
+         * sibling file with ".pub" appended, matching what
+         * "ssh-keygen" does for standard key files.
+         */
+        const char *fn = filename_to_str(filename);
+        char *pubfn = dupcat(fn, ".pub");
+        Filename *pubname = filename_from_str(pubfn);
+        FILE *fp = f_open(pubname, "w", false);
+        if (fp) {
+            char *pubstr = ssh2_pubkey_openssh_str(&state->ssh2key);
+            fputs(pubstr, fp);
+            fputc('\n', fp);
+            fclose(fp);
+            sfree(pubstr);
+        } else {
+            ret = -1;
+        }
+        filename_free(pubname);
+        sfree(pubfn);
+    }
+
+    return ret;
+}
+
+/*
  * Dialog-box function for the main PuTTYgen dialog box.
  */
 static INT_PTR CALLBACK MainDlgProc(HWND hwnd, UINT msg,
@@ -1636,9 +1719,10 @@ static INT_PTR CALLBACK MainDlgProc(HWND hwnd, UINT msg,
                       IDC_GENSTATIC, "&Generate", IDC_GENERATE);
             staticbtn(&cp, "Load an existing private key file",
                       IDC_LOADSTATIC, "&Load", IDC_LOAD);
-            static2btn(&cp, "Save the generated key", IDC_SAVESTATIC,
+            static3btn(&cp, "Save the generated key", IDC_SAVESTATIC,
                        "Save p&ublic key", IDC_SAVEPUB,
-                       "&Save private key", IDC_SAVE);
+                       "&Save private key", IDC_SAVE,
+                       "Save SSH &key", IDC_SAVESSH);
             endbox(&cp);
             beginbox(&cp, "Parameters", IDC_BOX_PARAMS);
             radioline(&cp, "Type of key to generate:", IDC_TYPESTATIC, 5,
@@ -2160,6 +2244,84 @@ static INT_PTR CALLBACK MainDlgProc(HWND hwnd, UINT msg,
                 }
             }
             break;
+          case IDC_SAVESSH:
+            if (HIWORD(wParam) != BN_CLICKED)
+                break;
+            state =
+                (struct MainDlgState *) GetWindowLongPtr(hwnd, GWLP_USERDATA);
+            if (!state->key_exists) {
+                MessageBox(hwnd, "Please generate or load a key first.",
+                           "PuTTYgen Error", MB_OK | MB_ICONERROR);
+                break;
+            }
+            if (!state->ssh2) {
+                MessageBox(hwnd, "OpenSSH key files can only be generated "
+                           "for SSH-2 keys", "PuTTYgen Error",
+                           MB_OK | MB_ICONERROR);
+                break;
+            }
+            {
+                char *defname = NULL;
+                const char *ssh_id, *leafname = "id_rsa";
+                Filename *fn, *deffn = NULL;
+
+                ssh_id = state->ssh2key.key ?
+                    ssh_key_alg(state->ssh2key.key)->ssh_id : "";
+
+                /*
+                 * Pick a conventional default filename for the private
+                 * key, matching OpenSSH's usual ~/.ssh/id_* names.
+                 */
+                if (!strncmp(ssh_id, "ssh-rsa", 7))
+                    leafname = "id_rsa";
+                else if (!strncmp(ssh_id, "ssh-dss", 7))
+                    leafname = "id_dsa";
+                else if (!strncmp(ssh_id, "ssh-ed25519", 11))
+                    leafname = "id_ed25519";
+                else if (strstr(ssh_id, "nistp"))
+                    leafname = "id_ecdsa";
+
+                /*
+                 * If the user has a ~/.ssh directory, default the save
+                 * location to it and name the file like a standard
+                 * OpenSSH private key.
+                 */
+                defname = get_default_ssh_key_path(leafname);
+                if (defname)
+                    deffn = filename_from_str(defname);
+
+                fn = request_file(
+                    hwnd, "Save SSH key as:", deffn, true, NULL, false,
+                    FILTER_ALL_FILES);
+                sfree(defname);
+                if (deffn)
+                    filename_free(deffn);
+
+                if (fn) {
+                    int ret;
+                    FILE *fp = f_open(fn, "r", false);
+                    if (fp) {
+                        char *buffer;
+                        fclose(fp);
+                        buffer = dupprintf("Overwrite existing file\n%s?",
+                                           filename_to_str(fn));
+                        ret = MessageBox(hwnd, buffer, "PuTTYgen Warning",
+                                         MB_YESNO | MB_ICONWARNING);
+                        sfree(buffer);
+                        if (ret != IDYES) {
+                            filename_free(fn);
+                            break;
+                        }
+                    }
+
+                    if (export_ssh_file(fn, state) <= 0) {
+                        MessageBox(hwnd, "Unable to save key file",
+                                   "PuTTYgen Error", MB_OK | MB_ICONERROR);
+                    }
+                    filename_free(fn);
+                }
+            }
+            break;
           case IDC_LOAD:
           case IDC_IMPORT:
             if (HIWORD(wParam) != BN_CLICKED)
@@ -2335,6 +2497,8 @@ static INT_PTR CALLBACK MainDlgProc(HWND hwnd, UINT msg,
           case IDC_SAVE:
             topic = WINHELP_CTX_puttygen_savepriv; break;
           case IDC_SAVEPUB:
+            topic = WINHELP_CTX_puttygen_savepub; break;
+          case IDC_SAVESSH:
             topic = WINHELP_CTX_puttygen_savepub; break;
           case IDC_TYPESTATIC:
           case IDC_KEYSSH1:

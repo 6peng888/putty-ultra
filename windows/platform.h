@@ -542,6 +542,9 @@ void staticbtn(struct ctlpos *cp, const char *stext, int sid,
                const char *btext, int bid);
 void static2btn(struct ctlpos *cp, const char *stext, int sid,
                 const char *btext1, int bid1, const char *btext2, int bid2);
+void static3btn(struct ctlpos *cp, const char *stext, int sid,
+                const char *btext1, int bid1, const char *btext2, int bid2,
+                const char *btext3, int bid3);
 void staticedit(struct ctlpos *cp, const char *stext,
                 int sid, int eid, int percentedit);
 void staticddl(struct ctlpos *cp, const char *stext,
