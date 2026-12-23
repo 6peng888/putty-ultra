@@ -58,13 +58,15 @@
 #define SG_ID_L_LABEL    1100
 #define SG_ID_L_PATH     1101
 #define SG_ID_L_LIST     1103
-#define SG_ID_L_FILTER   1105
+#define SG_ID_L_FILTER   1104
+#define SG_ID_L_FILTERCLR 1105
 #define SG_ID_L_BMARK    1106
 #define SG_ID_L_BOX      1107
 #define SG_ID_R_LABEL    1110
 #define SG_ID_R_PATH     1111
 #define SG_ID_R_LIST     1113
-#define SG_ID_R_FILTER   1115
+#define SG_ID_R_FILTER   1114
+#define SG_ID_R_FILTERCLR 1115
 #define SG_ID_R_BMARK    1116
 #define SG_ID_R_BOX      1117
 #define SG_ID_STATUS     1131   /* activity message, wrapped to 3 lines */
@@ -216,7 +218,8 @@ struct SgEntry {
 
 struct SgPane {
     HWND label, path, bmark, list;
-    HWND filtlabel, filtbox;    /* the filter row above the list */
+    HWND filtlabel, filtbox, filtclear;  /* the filter row above the list */
+    HWND filtedit;              /* filtbox's real edit control */
     char *cwd;                  /* UTF-8 */
 
     /*
@@ -372,6 +375,14 @@ struct SftpGui {
      */
     char *bm_path;
     bool bm_local;
+
+    /*
+     * Recent filter strings, shared by both panes and kept only for the
+     * lifetime of this page: local and remote filters are remembered
+     * together, most recent first, and are not written to any file.
+     */
+    char **filt_hist;
+    int nfilt_hist, filt_hist_cap;
 
     /* Realtime transfer rate, smoothed over successive samples. */
     double speed;               /* bytes per second */
@@ -4530,22 +4541,24 @@ static void sg_watch_label_edit(HWND edit)
 /* ----------------------------------------------------------------------
  * The filter boxes above the two lists.
  *
- * Their standard Edit behaviour (including character translation) is
- * supplied by the main message loop; this subclass only adds the
- * Return/Escape shortcuts.
+ * Each is an editable combo box whose drop-down remembers the most
+ * recent filter strings (see sg_filt_remember). Its standard edit
+ * behaviour (including character translation) is supplied by the main
+ * message loop; this subclass only adds the Return/Escape shortcuts.
  */
 
 static WNDPROC sg_filt_origproc;
+static WNDPROC sg_filt_edit_origproc;
 
-/* The window and pane a filter box belongs to, or NULL. */
+/* The window and pane a filter box's edit control belongs to, or NULL. */
 static SftpGui *sg_filt_find(HWND hwnd, bool *is_local)
 {
     for (SftpGui *g = sg_windows; g; g = g->next) {
-        if (hwnd == g->lcl.filtbox) {
+        if (hwnd == g->lcl.filtedit) {
             *is_local = true;
             return g;
         }
-        if (hwnd == g->rmt.filtbox) {
+        if (hwnd == g->rmt.filtedit) {
             *is_local = false;
             return g;
         }
@@ -4569,8 +4582,66 @@ static void sg_filt_apply(SftpGui *g, bool is_local)
     sg_pane_refilter(g, p);
 }
 
-static LRESULT CALLBACK sg_filt_proc(HWND hwnd, UINT msg, WPARAM wParam,
-                                     LPARAM lParam)
+/* Remember a filter string in this page's shared history, most recent
+ * first, so the drop-downs offer up to the last ten. */
+static void sg_filt_remember(SftpGui *g, const char *txt)
+{
+    int i;
+
+    if (!txt || !*txt)
+        return;
+
+    /* If it is already there, move it to the front. */
+    for (i = 0; i < g->nfilt_hist; i++) {
+        if (!strcmp(g->filt_hist[i], txt)) {
+            char *hit = g->filt_hist[i];
+            memmove(&g->filt_hist[1], &g->filt_hist[0],
+                    i * sizeof(char *));
+            g->filt_hist[0] = hit;
+            return;
+        }
+    }
+
+    /* Otherwise insert at the front, dropping the oldest past ten. */
+    if (g->nfilt_hist >= g->filt_hist_cap) {
+        g->filt_hist_cap = g->filt_hist_cap ? g->filt_hist_cap * 2 : 16;
+        g->filt_hist = sresize(g->filt_hist, g->filt_hist_cap, char *);
+    }
+    memmove(&g->filt_hist[1], &g->filt_hist[0],
+            g->nfilt_hist * sizeof(char *));
+    g->filt_hist[0] = dupstr(txt);
+    g->nfilt_hist++;
+    while (g->nfilt_hist > 10)
+        sfree(g->filt_hist[--g->nfilt_hist]);
+}
+
+/* Refill a filter box's drop-down with the remembered strings. */
+static void sg_filt_build(SftpGui *g, struct SgPane *p)
+{
+    /* Rebuild from scratch, so entries the combo box may have added
+     * itself (from typing) never accumulate or repeat. */
+    SendMessageW(p->filtbox, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < g->nfilt_hist; i++) {
+        wchar_t *w = sg_w(g->filt_hist[i]);
+        SendMessageW(p->filtbox, CB_ADDSTRING, 0, (LPARAM)w);
+        sfree(w);
+    }
+}
+
+/* Empty a filter box and show the whole directory again. */
+static void sg_filt_clear(SftpGui *g, bool is_local)
+{
+    struct SgPane *p = is_local ? &g->lcl : &g->rmt;
+
+    if (p->filtbox)
+        SetWindowTextW(p->filtbox, L"");
+    sg_filt_apply(g, is_local);
+    if (p->list)
+        SetFocus(p->list);
+}
+
+static LRESULT CALLBACK sg_filt_edit_proc(HWND hwnd, UINT msg,
+                                          WPARAM wParam, LPARAM lParam)
 {
     if (msg == WM_KEYDOWN) {
         if (wParam == VK_RETURN || wParam == VK_ESCAPE) {
@@ -4579,14 +4650,36 @@ static LRESULT CALLBACK sg_filt_proc(HWND hwnd, UINT msg, WPARAM wParam,
 
             if (wParam == VK_ESCAPE) {
                 /* Empty the box: the whole directory shows again. */
-                SetWindowTextW(hwnd, L"");
-                if (g)
-                    sg_filt_apply(g, is_local);
+                sg_filt_clear(g, is_local);
             } else if (g) {
-                /* Return hands the list back for selecting from. */
-                SetFocus(is_local ? g->lcl.list : g->rmt.list);
+                /* Return records the filter and hands the list back. */
+                struct SgPane *p = is_local ? &g->lcl : &g->rmt;
+                wchar_t buf[256];
+
+                GetWindowTextW(p->filtbox, buf, lenof(buf));
+                sg_filt_remember(g, sg_to_utf8(buf));
+                SetFocus(p->list);
             }
             return 0;
+        }
+    }
+    return CallWindowProcW(sg_filt_edit_origproc, hwnd, msg, wParam, lParam);
+}
+
+static LRESULT CALLBACK sg_filt_proc(HWND hwnd, UINT msg, WPARAM wParam,
+                                     LPARAM lParam)
+{
+    /* An empty drop-down: refill it with the remembered filters. */
+    if (msg == CBN_DROPDOWN) {
+        for (SftpGui *g = sg_windows; g; g = g->next) {
+            if (hwnd == g->lcl.filtbox) {
+                sg_filt_build(g, &g->lcl);
+                break;
+            }
+            if (hwnd == g->rmt.filtbox) {
+                sg_filt_build(g, &g->rmt);
+                break;
+            }
         }
     }
     return CallWindowProcW(sg_filt_origproc, hwnd, msg, wParam, lParam);
@@ -4594,10 +4687,20 @@ static LRESULT CALLBACK sg_filt_proc(HWND hwnd, UINT msg, WPARAM wParam,
 
 static void sg_subclass_filter(struct SgPane *p)
 {
+    COMBOBOXINFO ci;
+
     if (!p->filtbox)
         return;
     sg_filt_origproc = (WNDPROC)SetWindowLongPtrW(
         p->filtbox, GWLP_WNDPROC, (LONG_PTR)sg_filt_proc);
+
+    memset(&ci, 0, sizeof(ci));
+    ci.cbSize = sizeof(ci);
+    if (GetComboBoxInfo(p->filtbox, &ci) && ci.hwndItem) {
+        p->filtedit = ci.hwndItem;
+        sg_filt_edit_origproc = (WNDPROC)SetWindowLongPtrW(
+            p->filtedit, GWLP_WNDPROC, (LONG_PTR)sg_filt_edit_proc);
+    }
 }
 
 /* ----------------------------------------------------------------------
@@ -5320,19 +5423,25 @@ static void sg_create_controls(SftpGui *g)
                            LVS_REPORT | LVS_SHOWSELALWAYS | LVS_EDITLABELS,
                            WS_EX_CLIENTEDGE, SG_ID_R_LIST);
 
-    /* One filter box per pane: each hides what it does not match. */
+    /* One filter box per pane: each hides what it does not match. The
+     * box is an editable combo so its drop-down can list recent
+     * filters; a Clear button beside it empties the box. */
     g->lcl.filtlabel = sg_child(g, L"STATIC", "筛选",
                                 SS_LEFT | SS_CENTERIMAGE, 0, 0);
-    g->lcl.filtbox = sg_child(g, L"EDIT", "",
-                              ES_LEFT | ES_AUTOHSCROLL | WS_TABSTOP,
-                              WS_EX_CLIENTEDGE, SG_ID_L_FILTER);
+    g->lcl.filtbox = sg_child(g, L"COMBOBOX", "",
+                              CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_TABSTOP,
+                              0, SG_ID_L_FILTER);
     sg_subclass_filter(&g->lcl);
+    g->lcl.filtclear = sg_child(g, L"BUTTON", "Clear", BS_PUSHBUTTON, 0,
+                                SG_ID_L_FILTERCLR);
     g->rmt.filtlabel = sg_child(g, L"STATIC", "筛选",
                                 SS_LEFT | SS_CENTERIMAGE, 0, 0);
-    g->rmt.filtbox = sg_child(g, L"EDIT", "",
-                              ES_LEFT | ES_AUTOHSCROLL | WS_TABSTOP,
-                              WS_EX_CLIENTEDGE, SG_ID_R_FILTER);
+    g->rmt.filtbox = sg_child(g, L"COMBOBOX", "",
+                              CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_TABSTOP,
+                              0, SG_ID_R_FILTER);
     sg_subclass_filter(&g->rmt);
+    g->rmt.filtclear = sg_child(g, L"BUTTON", "Clear", BS_PUSHBUTTON, 0,
+                                SG_ID_R_FILTERCLR);
 
     ListView_SetExtendedListViewStyle(
         g->lcl.list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
@@ -5543,7 +5652,10 @@ static void sg_layout(SftpGui *g)
     list_h = remote_y + top_h - box_pad - list_y;
     sg_place(g->rmt.filtlabel, inner_x, filter_y, lblw, ctrl_h);
     sg_place(g->rmt.filtbox, inner_x + lblw + 2, filter_y,
-             inner_w - lblw - 2, ctrl_h);
+             inner_w - lblw - 2 - bmw - 2, row + 160);
+    sg_fit_combo_height(g->rmt.filtbox, row);
+    sg_place(g->rmt.filtclear, inner_x + inner_w - bmw, filter_y, bmw,
+             ctrl_h);
     sg_place(g->rmt.list, inner_x, list_y, inner_w, list_h);
 
     /* Local box contents. */
@@ -5555,7 +5667,10 @@ static void sg_layout(SftpGui *g)
     list_h = local_y + bot_h - box_pad - list_y;
     sg_place(g->lcl.filtlabel, inner_x, filter_y, lblw, ctrl_h);
     sg_place(g->lcl.filtbox, inner_x + lblw + 2, filter_y,
-             inner_w - lblw - 2, ctrl_h);
+             inner_w - lblw - 2 - bmw - 2, row + 160);
+    sg_fit_combo_height(g->lcl.filtbox, row);
+    sg_place(g->lcl.filtclear, inner_x + inner_w - bmw, filter_y, bmw,
+             ctrl_h);
     sg_place(g->lcl.list, inner_x, list_y, inner_w, list_h);
 
     /* Status bar parts in the bottom area. */
@@ -5654,6 +5769,9 @@ static void sg_free(SftpGui *g, bool channel_still_ours)
     sfree(g->rmt.bmarks);
     sfree(g->sessname);
     sfree(g->bm_path);
+    for (int i = 0; i < g->nfilt_hist; i++)
+        sfree(g->filt_hist[i]);
+    sfree(g->filt_hist);
     sfree(g->target_path);
     sfree(g->pick);
     sfree(g->ren_name);
@@ -5948,12 +6066,22 @@ static LRESULT CALLBACK SgWndProc(HWND hwnd, UINT msg, WPARAM wParam,
             return 0;
 
           case SG_ID_L_FILTER:
-            if (HIWORD(wParam) == EN_CHANGE)
+            if (HIWORD(wParam) == CBN_EDITCHANGE)
+                sg_filt_apply(g, true);
+            else if (HIWORD(wParam) == CBN_SELCHANGE)
                 sg_filt_apply(g, true);
             return 0;
           case SG_ID_R_FILTER:
-            if (HIWORD(wParam) == EN_CHANGE)
+            if (HIWORD(wParam) == CBN_EDITCHANGE)
                 sg_filt_apply(g, false);
+            else if (HIWORD(wParam) == CBN_SELCHANGE)
+                sg_filt_apply(g, false);
+            return 0;
+          case SG_ID_L_FILTERCLR:
+            sg_filt_clear(g, true);
+            return 0;
+          case SG_ID_R_FILTERCLR:
+            sg_filt_clear(g, false);
             return 0;
 
           case SG_ID_L_PATH:

@@ -88,6 +88,7 @@ Upload ->=上传 ->
 <- Download=<- 下载
 Refresh=刷新
 Filter=筛选
+Clear=清空
 Bookmark=收藏
 Remove bookmark=取消收藏
 Bookmarked: %s=已收藏：%s
