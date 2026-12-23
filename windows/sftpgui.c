@@ -4582,6 +4582,18 @@ static void sg_filt_apply(SftpGui *g, bool is_local)
     sg_pane_refilter(g, p);
 }
 
+/* The UTF-8 text currently in a pane's filter box (caller frees it). */
+static char *sg_filter_text(SftpGui *g, bool is_local)
+{
+    struct SgPane *p = is_local ? &g->lcl : &g->rmt;
+    wchar_t buf[256];
+
+    if (!p->filtbox)
+        return dupstr("");
+    GetWindowTextW(p->filtbox, buf, lenof(buf));
+    return sg_to_utf8(buf);
+}
+
 /* Remember a filter string in this page's shared history, most recent
  * first, so the drop-downs offer up to the last ten. */
 static void sg_filt_remember(SftpGui *g, const char *txt)
@@ -4654,10 +4666,10 @@ static LRESULT CALLBACK sg_filt_edit_proc(HWND hwnd, UINT msg,
             } else if (g) {
                 /* Return records the filter and hands the list back. */
                 struct SgPane *p = is_local ? &g->lcl : &g->rmt;
-                wchar_t buf[256];
+                char *txt = sg_filter_text(g, is_local);
 
-                GetWindowTextW(p->filtbox, buf, lenof(buf));
-                sg_filt_remember(g, sg_to_utf8(buf));
+                sg_filt_remember(g, txt);
+                sfree(txt);
                 SetFocus(p->list);
             }
             return 0;
@@ -6070,12 +6082,16 @@ static LRESULT CALLBACK SgWndProc(HWND hwnd, UINT msg, WPARAM wParam,
                 sg_filt_apply(g, true);
             else if (HIWORD(wParam) == CBN_SELCHANGE)
                 sg_filt_apply(g, true);
+            else if (HIWORD(wParam) == CBN_KILLFOCUS)
+                sg_filt_remember(g, sg_filter_text(g, true));
             return 0;
           case SG_ID_R_FILTER:
             if (HIWORD(wParam) == CBN_EDITCHANGE)
                 sg_filt_apply(g, false);
             else if (HIWORD(wParam) == CBN_SELCHANGE)
                 sg_filt_apply(g, false);
+            else if (HIWORD(wParam) == CBN_KILLFOCUS)
+                sg_filt_remember(g, sg_filter_text(g, false));
             return 0;
           case SG_ID_L_FILTERCLR:
             sg_filt_clear(g, true);

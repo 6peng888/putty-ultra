@@ -202,6 +202,8 @@ static void frame_pane_focused(WinGuiSeat *wgs);
 static void save_frame_placement(void);
 static void wgs_cleanup(WinGuiSeat *wgs);
 static void quick_panel_update_enabled(void);
+static void frame_default_size(int *width, int *height);
+static int tab_row_height(void);
 
 static struct sesslist sesslist;       /* for saved-session menu */
 
@@ -210,6 +212,7 @@ DECL_WINDOWS_FUNCTION(static, BOOL, GetMonitorInfoA, (HMONITOR, LPMONITORINFO));
 DECL_WINDOWS_FUNCTION(static, HMONITOR, MonitorFromPoint, (POINT, DWORD));
 DECL_WINDOWS_FUNCTION(static, HMONITOR, MonitorFromWindow, (HWND, DWORD));
 DECL_WINDOWS_FUNCTION(static, HRESULT, GetDpiForMonitor, (HMONITOR hmonitor, enum MONITOR_DPI_TYPE dpiType, UINT *dpiX, UINT *dpiY));
+DECL_WINDOWS_FUNCTION(static, UINT, GetDpiForWindow, (HWND hwnd));
 DECL_WINDOWS_FUNCTION(static, HRESULT, GetSystemMetricsForDpi, (int nIndex, UINT dpi));
 DECL_WINDOWS_FUNCTION(static, HRESULT, AdjustWindowRectExForDpi, (LPRECT lpRect, DWORD dwStyle, BOOL bMenu, DWORD dwExStyle, UINT dpi));
 
@@ -864,10 +867,19 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     wgs->font_height = 20;
     wgs->extra_width = 25;
     wgs->extra_height = 28;
-    guess_width = wgs->extra_width + wgs->font_width * conf_get_int(
-        wgs->conf, CONF_width);
-    guess_height = wgs->extra_height + wgs->font_height * conf_get_int(
-        wgs->conf, CONF_height);
+    if (gui_start_main_window_only) {
+        /*
+         * Opening straight into an empty window: size the frame from
+         * the configured font, so that opening the first session does
+         * not change the window's size or proportions.
+         */
+        frame_default_size(&guess_width, &guess_height);
+    } else {
+        guess_width = wgs->extra_width + wgs->font_width * conf_get_int(
+            wgs->conf, CONF_width);
+        guess_height = wgs->extra_height + wgs->font_height * conf_get_int(
+            wgs->conf, CONF_height);
+    }
     {
         RECT r;
         get_fullscreen_rect(wgs, &r);
@@ -883,7 +895,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
      * size and position it had when the application was last closed.
      */
     if (!tab_frame_hwnd) {
-        tab_frame_hwnd = frame_create(guess_width, guess_height + TAB_H);
+        tab_frame_hwnd = frame_create(guess_width, guess_height + tab_row_height());
         if (!tab_frame_hwnd)
             modalfatalbox("Unable to create frame window: %s",
                           win_strerror(GetLastError()));
@@ -1416,7 +1428,28 @@ static int tab_dpi(void)
         tab_list && tab_list[tab_active])
         dpi = tab_list[tab_active]->dpi_info.cur_dpi.y;
 
-    if (dpi <= 0) {
+    /*
+     * With no session open there is no terminal to ask, so use the DPI
+     * of the monitor the frame is actually on rather than the system
+     * DPI. On a per-monitor-aware process those can differ (e.g. a 100%
+     * monitor on a machine whose default scale is 125%), and the empty
+     * window then draws its strip and panels at the wrong scale until a
+     * session is opened and corrects it - a visible jump in proportions.
+     */
+    if (dpi <= 0 && tab_frame_hwnd && IsWindow(tab_frame_hwnd)) {
+        if (p_GetDpiForWindow)
+            dpi = (int)p_GetDpiForWindow(tab_frame_hwnd);
+        if (dpi <= 0 && p_GetDpiForMonitor && p_MonitorFromWindow) {
+            UINT dpiX, dpiY;
+            HMONITOR mon = p_MonitorFromWindow(tab_frame_hwnd,
+                                               MONITOR_DEFAULTTOPRIMARY);
+            if (p_GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)
+                == S_OK)
+                dpi = (int)dpiY;
+        }
+    }
+
+    if (dpi <= 0 && tab_frame_hwnd && IsWindow(tab_frame_hwnd)) {
         HDC hdc = GetDC(tab_frame_hwnd);
         dpi = GetDeviceCaps(hdc, LOGPIXELSY);
         ReleaseDC(tab_frame_hwnd, hdc);
@@ -1438,13 +1471,24 @@ static int tab_row_height(void)
 
 /*
  * The font used for the tab labels and the "+" button, scaled to the
- * current DPI. Cached, and rebuilt whenever the DPI changes.
+ * current DPI. Cached per DPI, and previous handles are deliberately
+ * kept alive rather than deleted: a control may still hold one of them
+ * (a relayout re-applies the new font, but a repaint can arrive first),
+ * and drawing with a deleted HFONT makes Windows fall back to a default
+ * device font, which on some systems looks quite different.
  */
 static HFONT tab_label_font(void)
 {
+    static struct { int dpi; HFONT font; } cache[8];
+    static int ncache = 0;
     int dpi = tab_dpi();
+    int i;
 
-    if (!g_tab_font || g_tab_font_dpi != dpi) {
+    for (i = 0; i < ncache; i++)
+        if (cache[i].dpi == dpi)
+            return cache[i].font;
+
+    {
         LOGFONTW lf;
         HFONT newfont;
 
@@ -1461,15 +1505,18 @@ static HFONT tab_label_font(void)
         }
 
         newfont = CreateFontIndirectW(&lf);
-        if (newfont) {
-            if (g_tab_font)
-                DeleteObject(g_tab_font);
-            g_tab_font = newfont;
-            g_tab_font_dpi = dpi;
-        }
-    }
+        if (!newfont)
+            return (HFONT)GetStockObject(DEFAULT_GUI_FONT);
 
-    return g_tab_font ? g_tab_font : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        if (ncache < (int)lenof(cache)) {
+            cache[ncache].dpi = dpi;
+            cache[ncache].font = newfont;
+            ncache++;
+        }
+        g_tab_font = newfont;
+        g_tab_font_dpi = dpi;
+        return newfont;
+    }
 }
 
 /*
@@ -2383,6 +2430,26 @@ static void quick_panel_layout(int x0, int cw, int ch)
     }
 
     quick_panel_create();
+
+    /*
+     * Keep the row's controls using the current DPI's font. The font is
+     * rebuilt when the window moves to a monitor of another scale, and
+     * a re-layout is the natural moment to hand the new one over (the
+     * panel is not a child of any tab, so a tab switch alone would
+     * otherwise leave it with the old one).
+     */
+    {
+        HFONT font = tab_label_font();
+        int j;
+
+        if (g_quick_edit_btn && IsWindow(g_quick_edit_btn))
+            SendMessageW(g_quick_edit_btn, WM_SETFONT, (WPARAM)font, FALSE);
+        if (g_quick_combo && IsWindow(g_quick_combo))
+            SendMessageW(g_quick_combo, WM_SETFONT, (WPARAM)font, FALSE);
+        for (j = 0; j < g_quick_btn_count; j++)
+            if (g_quick_btn[j] && IsWindow(g_quick_btn[j]))
+                SendMessageW(g_quick_btn[j], WM_SETFONT, (WPARAM)font, FALSE);
+    }
 
     pad = tab_scale(4);
     gap = tab_scale(4);
@@ -7400,7 +7467,7 @@ static void new_session_finish(WinGuiSeat *wgs)
      * size and position it had when the application was last closed.
      */
     if (!tab_frame_hwnd) {
-        tab_frame_hwnd = frame_create(guess_width, guess_height + TAB_H);
+        tab_frame_hwnd = frame_create(guess_width, guess_height + tab_row_height());
         if (!tab_frame_hwnd)
             modalfatalbox("Unable to create frame window: %s",
                           win_strerror(GetLastError()));
@@ -8158,6 +8225,62 @@ static int get_font_width(WinGuiSeat *wgs, HDC hdc, const TEXTMETRIC *tm)
 #undef LAST
     }
     return ret;
+}
+
+/*
+ * Work out the frame's initial pixel size for an empty window (one
+ * opened before any session exists), using the configured font rather
+ * than the rough guesses. That way the window does not change size or
+ * proportions when the first session is opened: the frame created at
+ * startup and the frame a session would produce come out the same.
+ */
+static void frame_default_size(int *width, int *height)
+{
+    Conf *conf = conf_new();
+    FontSpec *font;
+    LOGFONT lf;
+    HFONT hfont, oldfont;
+    HDC hdc;
+    TEXTMETRIC tm;
+    int cell_w, cell_h;
+    int margin_w, margin_h;
+
+    /* Use the same default settings a bare session would start from. */
+    do_defaults(NULL, conf);
+
+    font = conf_get_fontspec(conf, CONF_font);
+    memset(&lf, 0, sizeof(lf));
+    lf.lfHeight = font->height > 0 ?
+        -MulDiv(font->height, tab_dpi(), 72) : -MulDiv(9, tab_dpi(), 12);
+    lf.lfWidth = 0;
+    lf.lfCharSet = font->charset;
+    lf.lfPitchAndFamily = FIXED_PITCH | FF_DONTCARE;
+    strncpy(lf.lfFaceName, font->name, lenof(lf.lfFaceName) - 1);
+
+    hdc = GetDC(NULL);
+    hfont = CreateFontIndirect(&lf);
+    oldfont = SelectObject(hdc, hfont);
+    GetTextMetrics(hdc, &tm);
+    cell_h = tm.tmHeight;
+    cell_w = tm.tmAveCharWidth;
+    SelectObject(hdc, oldfont);
+    DeleteObject(hfont);
+    ReleaseDC(NULL, hdc);
+
+    if (cell_w < 1)
+        cell_w = 8;
+    if (cell_h < 1)
+        cell_h = 16;
+
+    /* The window furniture around the terminal area, scaled to the
+     * current DPI (the values the non-tabbed startup uses at 96 dpi). */
+    margin_w = tab_scale(25);
+    margin_h = tab_scale(28);
+
+    *width = margin_w + cell_w * conf_get_int(conf, CONF_width);
+    *height = margin_h + cell_h * conf_get_int(conf, CONF_height);
+
+    conf_free(conf);
 }
 
 static void init_dpi_info(WinGuiSeat *wgs)
@@ -11196,6 +11319,7 @@ static void init_winfuncs(void)
     GET_WINDOWS_FUNCTION_NO_TYPECHECK(user32_module, MonitorFromPoint);
     GET_WINDOWS_FUNCTION_NO_TYPECHECK(user32_module, MonitorFromWindow);
     GET_WINDOWS_FUNCTION_NO_TYPECHECK(shcore_module, GetDpiForMonitor);
+    GET_WINDOWS_FUNCTION_NO_TYPECHECK(user32_module, GetDpiForWindow);
     GET_WINDOWS_FUNCTION_NO_TYPECHECK(user32_module, GetSystemMetricsForDpi);
     GET_WINDOWS_FUNCTION_NO_TYPECHECK(user32_module, AdjustWindowRectExForDpi);
 }
