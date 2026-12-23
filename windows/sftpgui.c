@@ -75,6 +75,14 @@
 #define SG_ID_CONN       1135   /* SFTP/SCP connection state */
 #define SG_ID_RATE       1136   /* transfer speed and elapsed time */
 
+/*
+ * Recent filter strings, kept per page for its lifetime. A fixed array
+ * avoids any dynamic allocation for this history; each entry holds up
+ * to SG_FILT_HIST_LEN-1 bytes of UTF-8 plus a terminator.
+ */
+#define SG_FILT_HIST_MAX 10
+#define SG_FILT_HIST_LEN 100
+
 /* Controls of the shared function bar in the root panel. */
 #define SG_ID_ROOT_MSG        1200
 #define SG_ID_ROOT_PROTO      1201
@@ -380,9 +388,10 @@ struct SftpGui {
      * Recent filter strings, shared by both panes and kept only for the
      * lifetime of this page: local and remote filters are remembered
      * together, most recent first, and are not written to any file.
+     * Stored as a fixed array so no memory is ever allocated for it.
      */
-    char **filt_hist;
-    int nfilt_hist, filt_hist_cap;
+    char filt_hist[SG_FILT_HIST_MAX][SG_FILT_HIST_LEN];
+    int nfilt_hist;
 
     /* Realtime transfer rate, smoothed over successive samples. */
     double speed;               /* bytes per second */
@@ -4594,37 +4603,72 @@ static char *sg_filter_text(SftpGui *g, bool is_local)
     return sg_to_utf8(buf);
 }
 
+/* Copy a UTF-8 string into a fixed buffer, never splitting a multi-byte
+ * character and always NUL-terminating. 'bufsize' counts the whole
+ * buffer including the terminator, so at most bufsize-1 bytes are kept.
+ * Returns the number of bytes stored (not counting the terminator). */
+static size_t sg_utf8_copy(char *dst, const char *src, size_t bufsize)
+{
+    size_t out = 0;
+
+    if (bufsize == 0)
+        return 0;
+
+    while (*src) {
+        unsigned char c = (unsigned char)*src;
+        size_t len;
+
+        if (c < 0x80)
+            len = 1;
+        else if ((c & 0xE0) == 0xC0)
+            len = 2;
+        else if ((c & 0xF0) == 0xE0)
+            len = 3;
+        else if ((c & 0xF8) == 0xF0)
+            len = 4;
+        else
+            len = 1;               /* stray byte: copy it on its own */
+
+        /* The whole character has to fit, leaving room for the NUL. */
+        if (out + len > bufsize - 1)
+            break;
+
+        memcpy(dst + out, src, len);
+        out += len;
+        src += len;
+    }
+
+    dst[out] = '\0';
+    return out;
+}
+
 /* Remember a filter string in this page's shared history, most recent
- * first, so the drop-downs offer up to the last ten. */
+ * first, so the drop-downs offer up to the last ten. Long strings are
+ * truncated on a character boundary (see sg_utf8_copy). */
 static void sg_filt_remember(SftpGui *g, const char *txt)
 {
+    char hit[SG_FILT_HIST_LEN];
     int i;
 
     if (!txt || !*txt)
         return;
 
-    /* If it is already there, move it to the front. */
+    /* If it is already there, remember which one it was. */
     for (i = 0; i < g->nfilt_hist; i++) {
-        if (!strcmp(g->filt_hist[i], txt)) {
-            char *hit = g->filt_hist[i];
-            memmove(&g->filt_hist[1], &g->filt_hist[0],
-                    i * sizeof(char *));
-            g->filt_hist[0] = hit;
-            return;
-        }
+        if (!strcmp(g->filt_hist[i], txt))
+            break;
+    }
+    if (i < g->nfilt_hist) {
+        strcpy(hit, g->filt_hist[i]);   /* move it to the front */
+    } else {
+        sg_utf8_copy(hit, txt, sizeof(hit));
+        if (g->nfilt_hist < SG_FILT_HIST_MAX)
+            g->nfilt_hist++;
     }
 
-    /* Otherwise insert at the front, dropping the oldest past ten. */
-    if (g->nfilt_hist >= g->filt_hist_cap) {
-        g->filt_hist_cap = g->filt_hist_cap ? g->filt_hist_cap * 2 : 16;
-        g->filt_hist = sresize(g->filt_hist, g->filt_hist_cap, char *);
-    }
     memmove(&g->filt_hist[1], &g->filt_hist[0],
-            g->nfilt_hist * sizeof(char *));
-    g->filt_hist[0] = dupstr(txt);
-    g->nfilt_hist++;
-    while (g->nfilt_hist > 10)
-        sfree(g->filt_hist[--g->nfilt_hist]);
+            (g->nfilt_hist - 1) * SG_FILT_HIST_LEN);
+    strcpy(g->filt_hist[0], hit);
 }
 
 /* Refill a filter box's drop-down with the remembered strings. */
@@ -5781,9 +5825,6 @@ static void sg_free(SftpGui *g, bool channel_still_ours)
     sfree(g->rmt.bmarks);
     sfree(g->sessname);
     sfree(g->bm_path);
-    for (int i = 0; i < g->nfilt_hist; i++)
-        sfree(g->filt_hist[i]);
-    sfree(g->filt_hist);
     sfree(g->target_path);
     sfree(g->pick);
     sfree(g->ren_name);
@@ -6082,16 +6123,22 @@ static LRESULT CALLBACK SgWndProc(HWND hwnd, UINT msg, WPARAM wParam,
                 sg_filt_apply(g, true);
             else if (HIWORD(wParam) == CBN_SELCHANGE)
                 sg_filt_apply(g, true);
-            else if (HIWORD(wParam) == CBN_KILLFOCUS)
-                sg_filt_remember(g, sg_filter_text(g, true));
+            else if (HIWORD(wParam) == CBN_KILLFOCUS) {
+                char *txt = sg_filter_text(g, true);
+                sg_filt_remember(g, txt);
+                sfree(txt);
+            }
             return 0;
           case SG_ID_R_FILTER:
             if (HIWORD(wParam) == CBN_EDITCHANGE)
                 sg_filt_apply(g, false);
             else if (HIWORD(wParam) == CBN_SELCHANGE)
                 sg_filt_apply(g, false);
-            else if (HIWORD(wParam) == CBN_KILLFOCUS)
-                sg_filt_remember(g, sg_filter_text(g, false));
+            else if (HIWORD(wParam) == CBN_KILLFOCUS) {
+                char *txt = sg_filter_text(g, false);
+                sg_filt_remember(g, txt);
+                sfree(txt);
+            }
             return 0;
           case SG_ID_L_FILTERCLR:
             sg_filt_clear(g, true);

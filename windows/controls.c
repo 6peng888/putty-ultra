@@ -17,6 +17,7 @@
 #include <ctype.h>
 #include <limits.h>
 #include <wchar.h>
+#include <wctype.h>
 
 #include "putty.h"
 #include "misc.h"
@@ -466,13 +467,21 @@ char *staticwrap(struct ctlpos *cp, HWND hwnd, const char *text, int *lines)
     int width, nlines, j;
     INT *pwidths, nfit;
     SIZE size;
-    const char *p;
     RECT r;
     HFONT oldfont, newfont;
+    /*
+     * The text may be UTF-8 (e.g. a translation-table entry for a
+     * non-ASCII UI language). Measuring it a byte at a time with the
+     * ANSI API would both miscount the characters and, when the string
+     * is not representable in the system code page at all, risk
+     * breaking a multi-byte character in half. So do the wrapping in
+     * wide characters and convert back at the end.
+     */
+    wchar_t *wtext = dup_mb_to_wc(CP_UTF8, text);
+    const wchar_t *wp = wtext;
 
     strbuf *sb = strbuf_new();
-    p = text;
-    pwidths = snewn(1+strlen(text), INT);
+    pwidths = snewn(1+wcslen(wtext), INT);
 
     /*
      * Work out the width the text will need to fit in, by doing
@@ -494,17 +503,19 @@ char *staticwrap(struct ctlpos *cp, HWND hwnd, const char *text, int *lines)
     newfont = (HFONT)SendMessage(hwnd, WM_GETFONT, 0, 0);
     oldfont = SelectObject(hdc, newfont);
 
-    while (*p) {
-        if (!GetTextExtentExPoint(hdc, p, strlen(p), width,
-                                  &nfit, pwidths, &size) ||
-            (size_t)nfit >= strlen(p)) {
+    while (*wp) {
+        if (!GetTextExtentExPointW(hdc, wp, wcslen(wp), width,
+                                   &nfit, pwidths, &size) ||
+            (size_t)nfit >= wcslen(wp)) {
             /*
-             * Either GetTextExtentExPoint returned failure, or the
+             * Either GetTextExtentExPointW returned failure, or the
              * whole of the rest of the text fits on this line.
              * Either way, we stop wrapping, copy the remainder of
              * the input string unchanged to the output, and leave.
              */
-            put_datapl(sb, ptrlen_from_asciz(p));
+            char *rest = dup_wc_to_mb(CP_UTF8, wp, "?");
+            put_datapl(sb, ptrlen_from_asciz(rest));
+            sfree(rest);
             break;
         }
 
@@ -515,18 +526,31 @@ char *staticwrap(struct ctlpos *cp, HWND hwnd, const char *text, int *lines)
          * the line at `nfit'.
          */
         for (j = nfit; j > 0; j--) {
-            if (isspace((unsigned char)p[j])) {
+            if (iswspace(wp[j])) {
                 nfit = j;
                 break;
             }
         }
+        /* Guarantee forward progress even if nothing fitted. */
+        if (nfit <= 0)
+            nfit = 1;
 
-        put_data(sb, p, nfit);
+        {
+            wchar_t *chunk = snewn(nfit + 1, wchar_t);
+            char *chunk_mb;
+
+            memcpy(chunk, wp, nfit * sizeof(wchar_t));
+            chunk[nfit] = L'\0';
+            chunk_mb = dup_wc_to_mb(CP_UTF8, chunk, "?");
+            put_datapl(sb, ptrlen_from_asciz(chunk_mb));
+            sfree(chunk_mb);
+            sfree(chunk);
+        }
         put_byte(sb, '\n');
 
-        p += nfit;
-        while (*p && isspace((unsigned char)*p))
-            p++;
+        wp += nfit;
+        while (*wp && iswspace(*wp))
+            wp++;
 
         nlines++;
     }
@@ -537,6 +561,7 @@ char *staticwrap(struct ctlpos *cp, HWND hwnd, const char *text, int *lines)
     if (lines) *lines = nlines;
 
     sfree(pwidths);
+    sfree(wtext);
 
     return strbuf_to_str(sb);
 }

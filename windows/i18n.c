@@ -208,8 +208,13 @@ wchar_t *i18n_menu_label_w(const char *english)
 {
     wchar_t *label = i18n_lookup_w(english);
 
+    /*
+     * No translation: fall back to the English source text. It is
+     * ASCII, but the rest of this file treats its strings as UTF-8, so
+     * convert it the same way rather than through the system code page.
+     */
     if (!label)
-        label = dup_mb_to_wc(DEFAULT_CODEPAGE, english);
+        label = dup_mb_to_wc(CP_UTF8, english);
     if (!label)
         return NULL;
 

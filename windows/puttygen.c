@@ -528,7 +528,11 @@ static INT_PTR CALLBACK AboutProc(HWND hwnd, UINT msg,
             char *buildinfo_text = buildinfo("\r\n");
             /*
              * Patch identification line, configured in putty-ultra.cfg
-             * and baked in at build time as patchinfo.h.
+             * and baked in at build time as patchinfo.h. The values may
+             * contain non-ASCII text (the file is UTF-8), so set the
+             * result with the Unicode control, converting the whole
+             * string from UTF-8, rather than letting the ANSI one
+             * re-encode it through the system code page.
              */
             char *patched_text;
             if (PATCH_VERSION[0] && PATCH_AUTHOR[0])
@@ -540,11 +544,14 @@ static INT_PTR CALLBACK AboutProc(HWND hwnd, UINT msg,
                 "PuTTYgen\r\n\r\n%s\r\n\r\n%s%s\r\n\r\n%s",
                 ver, patched_text, buildinfo_text,
                 "\251 " SHORT_COPYRIGHT_DETAILS ". All rights reserved.");
+            wchar_t *wtext = dup_mb_to_wc(CP_UTF8, text);
+
             sfree(patched_text);
             sfree(buildinfo_text);
-            SetDlgItemText(hwnd, 1000, text);
-            MakeDlgItemBorderless(hwnd, 1000);
             sfree(text);
+            SetDlgItemTextW(hwnd, 1000, wtext);
+            MakeDlgItemBorderless(hwnd, 1000);
+            sfree(wtext);
         }
         return 1;
       case WM_COMMAND:
