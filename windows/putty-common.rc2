@@ -111,23 +111,24 @@ END
  * The box that edits the quick input items: the list of what is defined
  * (in the order the panel will use, rearranged by dragging), the name and
  * text of the item selected in it, and the buttons that add, change and
- * remove items.
+ * remove items, laid out like the Session configuration box's Quick
+ * Input page.
  */
-IDD_QUICKBOX DIALOG DISCARDABLE 0, 0, 262, 146
+IDD_QUICKBOX DIALOG DISCARDABLE 0, 0, 262, 262
 STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Quick Input Items"
 FONT 8, "MS Shell Dlg"
 BEGIN
-    LISTBOX IDC_QUICK_LIST, 8, 8, 92, 100, LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP
-    LTEXT "Drag to reorder.", IDC_QUICK_HINT, 8, 112, 92, 9
-    LTEXT "Name:", IDC_QUICK_NAME_LABEL, 108, 8, 60, 9
-    EDITTEXT IDC_QUICK_NAME, 108, 18, 146, 12, ES_AUTOHSCROLL
-    LTEXT "Text:", IDC_QUICK_TEXT_LABEL, 108, 34, 60, 9
-    EDITTEXT IDC_QUICK_TEXT, 108, 44, 146, 54, ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | ES_WANTRETURN
-    PUSHBUTTON "New", IDC_QUICK_NEW, 108, 102, 44, 14
-    PUSHBUTTON "Save", IDC_QUICK_SAVE, 156, 102, 44, 14
-    PUSHBUTTON "Delete", IDC_QUICK_DEL, 204, 102, 50, 14
-    PUSHBUTTON "Close", IDCANCEL, 204, 122, 50, 14
+    LTEXT "Items (drag to reorder):", IDC_QUICK_HINT, 8, 8, 246, 9
+    LISTBOX IDC_QUICK_LIST, 8, 19, 246, 72, LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Name:", IDC_QUICK_NAME_LABEL, 8, 97, 246, 9
+    EDITTEXT IDC_QUICK_NAME, 8, 107, 246, 12, ES_AUTOHSCROLL
+    LTEXT "Text:", IDC_QUICK_TEXT_LABEL, 8, 123, 246, 9
+    EDITTEXT IDC_QUICK_TEXT, 8, 133, 246, 86, ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | ES_WANTRETURN
+    PUSHBUTTON "New", IDC_QUICK_NEW, 8, 223, 78, 14
+    PUSHBUTTON "Modify", IDC_QUICK_SAVE, 90, 223, 78, 14
+    PUSHBUTTON "Delete", IDC_QUICK_DEL, 172, 223, 82, 14
+    PUSHBUTTON "Close", IDCANCEL, 8, 241, 246, 14
 END
 
 #include "version.rc2"

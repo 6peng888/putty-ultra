@@ -481,6 +481,7 @@ struct prefslist {
     int srcitem;
     int dummyitem;
     bool dragging;
+    bool nobuttons;                    /* no up/down buttons */
 };
 
 /*
@@ -713,6 +714,13 @@ void win_gui_apply_preferences(void);
 
 /* Show the Preferences dialogue, modal to `hwnd'. */
 void modal_preferences_box(HWND hwnd);
+
+/*
+ * The configuration box's Quick Input page keeps each session's items in
+ * that session's own configuration file. After changing them, call this
+ * so the panel's session row reloads.
+ */
+void win_quick_input_refresh(void);
 
 /*
  * Toggle whether the batch input panel is shown (the title bar menu's

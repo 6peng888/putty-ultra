@@ -257,6 +257,25 @@ dlgcontrol *ctrl_editbox(struct controlset *s, const char *label,
     c->editbox.percentwidth = percentage;
     c->editbox.password = false;
     c->editbox.has_list = false;
+    c->editbox.multiline = false;
+    c->editbox.height = 1;
+    c->context2 = context2;
+    return c;
+}
+
+dlgcontrol *ctrl_editbox_multiline(struct controlset *s, const char *label,
+                                   int height,
+                                   HelpCtx helpctx, handler_fn handler,
+                                   intorptr context, intorptr context2)
+{
+    dlgcontrol *c = ctrl_new(s, CTRL_EDITBOX, helpctx, handler, context);
+    c->label = label ? dupstr(label) : NULL;
+    c->editbox.shortcut = NO_SHORTCUT;
+    c->editbox.percentwidth = 100;
+    c->editbox.password = false;
+    c->editbox.has_list = false;
+    c->editbox.multiline = true;
+    c->editbox.height = height > 0 ? height : 1;
     c->context2 = context2;
     return c;
 }
@@ -391,6 +410,7 @@ dlgcontrol *ctrl_draglist(struct controlset *s, const char *label,
     c->listbox.percentages = NULL;
     c->listbox.hscroll = false;
     c->listbox.tree = false;
+    c->listbox.nobuttons = false;
     return c;
 }
 

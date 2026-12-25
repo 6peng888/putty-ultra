@@ -235,6 +235,12 @@ struct dlgcontrol {
              * combination.
              */
             bool has_list;
+            /*
+             * If this is set, the edit box is a multi-line text area,
+             * `height' lines tall, rather than a single-line field.
+             */
+            bool multiline;
+            int height;                /* height in lines, if multiline */
         } editbox;
         struct { /* for CTRL_RADIO */
             /*
@@ -372,6 +378,12 @@ struct dlgcontrol {
              * show a flat list.
              */
             bool tree;
+            /*
+             * On a drag list, suppress the up and down buttons
+             * altogether: the rows are reordered by dragging instead,
+             * and the list then uses the full width.
+             */
+            bool nobuttons;
         } listbox;
         struct { /* for CTRL_FILESELECT */
             char shortcut;
@@ -544,6 +556,11 @@ dlgcontrol *ctrl_editbox(struct controlset *, const char *label,
                          char shortcut, int percentage, HelpCtx helpctx,
                          handler_fn handler,
                          intorptr context, intorptr context2);
+/* A multi-line text area, `height' lines tall. */
+dlgcontrol *ctrl_editbox_multiline(struct controlset *, const char *label,
+                                   int height, HelpCtx helpctx,
+                                   handler_fn handler,
+                                   intorptr context, intorptr context2);
 dlgcontrol *ctrl_combobox(struct controlset *, const char *label,
                           char shortcut, int percentage, HelpCtx helpctx,
                           handler_fn handler,

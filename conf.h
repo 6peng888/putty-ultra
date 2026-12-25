@@ -1315,3 +1315,14 @@ CONF_OPTION(winclass,
     DEFAULT_STR(""),
     SAVE_KEYWORD("WindowClass"),
 )
+CONF_OPTION(quick_input,
+    /*
+     * The session-specific quick input items, as a single encoded
+     * string (see quick_input.c for the format). Part of the saved
+     * session data, so they are stored in the session's configuration
+     * file and removed along with it.
+     */
+    VALUE_TYPE(STR),
+    DEFAULT_STR(""),
+    SAVE_KEYWORD("QuickInput"),
+)

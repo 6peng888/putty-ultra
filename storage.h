@@ -128,6 +128,19 @@ void write_sftp_bookmarks(const char *session, strbuf *entries);
 strbuf *read_quick_inputs(void);
 void write_quick_inputs(strbuf *data);
 
+/*
+ * The session-specific quick input items are stored in the session's
+ * saved configuration (CONF_quick_input), as a single string holding a
+ * run of records separated by ','; each record is the percent-encoded
+ * item name, then ':', then the percent-encoded text the item sends.
+ * These two helpers convert between that string and an array of
+ * name/text pointers. decode allocates fresh strings (free with sfree);
+ * encode returns a fresh string (free with sfree).
+ */
+char *quick_input_list_encode(char **names, char **texts, int count);
+void quick_input_list_decode(const char *value,
+                             char ***names, char ***texts, int *count);
+
 /* ----------------------------------------------------------------------
  * Functions to access PuTTY's host key database.
  */

@@ -61,8 +61,16 @@ Batch input:=批量输入：
 
 # ===== 快捷输入区域 =====
 Quick input:=快捷输入：
+Session quick input:=会话快捷输入：
+Shared quick input:=共享快捷输入：
+Quick Input=快捷输入
+Quick input items shown in this session's panel=本会话面板中显示的快捷输入项
+Items:=输入项：
+Items (drag to reorder):=输入项（拖动可排序）：
 Edit...=编辑...
 Quick Input Items=快捷输入项
+Session Quick Input Items=会话快捷输入管理
+Shared Quick Input Items=共享快捷输入管理
 Name:=名称：
 Text:=文本：
 New=新建

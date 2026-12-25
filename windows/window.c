@@ -1986,11 +1986,13 @@ static void batch_panel_refresh(void)
 
 /* ===== Quick input panel (added modification) =====
  *
- * A row along the bottom of the frame, below the batch input panel: the
- * quick input items, which are snippets of text the user defines. Picking
- * one sends it to whatever had the keyboard - a session's pane, or the
- * batch input box - without a line break, so that it can still be
- * corrected (or completed) before it is submitted.
+ * Two rows along the bottom of the frame, below the batch input panel:
+ * the upper one holds the active session's own quick input items, and the
+ * lower one the global items shared by every window. Each item is a
+ * snippet of text the user defines; picking one sends it to whatever had
+ * the keyboard - a session's pane, or the batch input box - without a
+ * line break, so that it can still be corrected (or completed) before it
+ * is submitted.
  *
  * The items are kept in the order the user gave them. As many of them as
  * fit across the frame get a button of their own, in that order; the ones
@@ -2006,131 +2008,252 @@ struct quick_input {
     char *text;                    /* what picking it sends (UTF-8) */
 };
 
-static struct quick_input *g_quick = NULL;
-static int g_quick_count = 0;
-static bool g_quick_loaded = false;   /* items read from storage yet? */
-static bool g_quick_dirty = true;     /* the row's contents need redoing */
-static int g_quick_h = 0;             /* height taken from the bottom */
-static HWND g_quick_edit_btn = NULL;
-static HWND *g_quick_btn = NULL;      /* one button per item that fits */
-static int g_quick_btn_count = 0;     /* how many of those have been made */
-static int g_quick_shown = 0;         /* how many are on show at the moment */
-static HWND g_quick_combo = NULL;
-static bool g_quick_combo_shown = false;  /* is the drop-down up just now? */
-static RECT g_quick_label_rect;       /* where the caption goes */
-static int g_quick_items_enabled = -1; /* -1 until first applied */
+/*
+ * There are two of these rows. The lower one, `global', is the same set
+ * of items in every window and is kept in the preferences folder. The
+ * upper one, `session', belongs to the active session: its items are
+ * saved in that session's configuration folder, so each saved session has
+ * a set of its own, and a session started without a saved name has none.
+ */
+struct quick_row {
+    char *sessname;                /* session key, or NULL for the global row */
+    Conf *conf;                    /* the session's config, or NULL */
+    struct quick_input *items;
+    int count;
+    bool loaded;                   /* items read from storage yet? */
+    bool dirty;                    /* the row's contents need redoing */
+    int height;                    /* height taken from the bottom */
+    HWND edit_btn;
+    HWND *btns;                    /* one button per item that fits */
+    int btn_count;                 /* how many of those have been made */
+    int shown;                     /* how many are on show at the moment */
+    HWND combo;
+    bool combo_shown;              /* is the drop-down up just now? */
+    RECT label_rect;               /* where the caption goes */
+    int items_enabled;             /* -1 until first applied */
+};
 
-/* Read the stored items. Called on first use, and when the editor opens. */
-static void quick_inputs_load(void)
+static struct quick_row g_quick_rows[2];
+#define g_quick_global (g_quick_rows[0])
+#define g_quick_session (g_quick_rows[1])
+static bool g_quick_inited = false;
+static int g_quick_h = 0;             /* height both rows take together */
+static int g_quick_glob_h = 0;        /* height of the lower (global) row */
+
+static void quick_row_init(struct quick_row *r)
 {
-    strbuf *sb;
-    const char *p, *end;
-
-    if (g_quick_loaded)
-        return;
-    g_quick_loaded = true;
-    g_quick_dirty = true;
-
-    sb = read_quick_inputs();
-    if (!sb)
-        return;
-
-    p = sb->s;
-    end = sb->s + sb->len;
-    while (p < end && g_quick_count < QUICK_MAX) {
-        const char *field[2] = { NULL, NULL };
-        int i;
-
-        for (i = 0; i < 2; i++) {
-            const char *z = memchr(p, '\0', (size_t)(end - p));
-
-            if (!z)
-                break;
-            field[i] = p;
-            p = z + 1;
-        }
-        if (i < 2)
-            break;
-
-        g_quick = sresize(g_quick, g_quick_count + 1, struct quick_input);
-        g_quick[g_quick_count].name = dupstr(field[0]);
-        g_quick[g_quick_count].text = dupstr(field[1]);
-        g_quick_count++;
-    }
-
-    strbuf_free(sb);
+    r->sessname = NULL;
+    r->conf = NULL;
+    r->combo_shown = false;
+    r->shown = 0;
+    r->btn_count = 0;
+    r->items = NULL;
+    r->btns = NULL;
+    r->count = 0;
+    r->loaded = false;
+    r->dirty = true;
+    r->height = 0;
+    r->edit_btn = NULL;
+    r->combo = NULL;
+    r->items_enabled = -1;
+    SetRectEmpty(&r->label_rect);
 }
 
-/* Write the items out, so that the next run finds them. */
-static void quick_inputs_save(void)
+/* Read the stored items. Called on first use, and when the editor opens. */
+static void quick_inputs_load(struct quick_row *r)
 {
-    strbuf *sb = strbuf_new();
+    const char *value;
 
-    for (int i = 0; i < g_quick_count; i++) {
-        put_data(sb, g_quick[i].name, strlen(g_quick[i].name) + 1);
-        put_data(sb, g_quick[i].text, strlen(g_quick[i].text) + 1);
+    if (r->loaded)
+        return;
+    r->loaded = true;
+    r->dirty = true;
+
+    if (r == &g_quick_global) {
+        strbuf *sb = read_quick_inputs();
+        const char *p, *end;
+
+        if (!sb)
+            return;
+        p = sb->s;
+        end = sb->s + sb->len;
+        while (p < end && r->count < QUICK_MAX) {
+            const char *field[2] = { NULL, NULL };
+            int i;
+
+            for (i = 0; i < 2; i++) {
+                const char *z = memchr(p, '\0', (size_t)(end - p));
+
+                if (!z)
+                    break;
+                field[i] = p;
+                p = z + 1;
+            }
+            if (i < 2)
+                break;
+
+            r->items = sresize(r->items, r->count + 1,
+                               struct quick_input);
+            r->items[r->count].name = dupstr(field[0]);
+            r->items[r->count].text = dupstr(field[1]);
+            r->count++;
+        }
+        strbuf_free(sb);
+        return;
     }
-    write_quick_inputs(sb);
-    strbuf_free(sb);
+
+    /* The session row reads its items out of the session's config. */
+    if (!r->conf)
+        return;
+    value = conf_get_str(r->conf, CONF_quick_input);
+    {
+        char **names = NULL, **texts = NULL;
+        int count = 0;
+
+        quick_input_list_decode(value, &names, &texts, &count);
+        for (int i = 0; i < count && r->count < QUICK_MAX; i++) {
+            r->items = sresize(r->items, r->count + 1,
+                               struct quick_input);
+            r->items[r->count].name = names[i];
+            r->items[r->count].text = texts[i];
+            r->count++;
+        }
+        /* Free anything past the cap (or every entry if none were kept). */
+        for (int i = r->count; i < count; i++) {
+            sfree(names[i]);
+            sfree(texts[i]);
+        }
+        sfree(names);
+        sfree(texts);
+    }
+}
+
+/* Write the items back into the session's config and save it. */
+static void quick_inputs_save(struct quick_row *r)
+{
+    strbuf *sb;
+
+    if (r == &g_quick_global) {
+        sb = strbuf_new();
+        for (int i = 0; i < r->count; i++) {
+            put_data(sb, r->items[i].name, strlen(r->items[i].name) + 1);
+            put_data(sb, r->items[i].text, strlen(r->items[i].text) + 1);
+        }
+        write_quick_inputs(sb);
+        strbuf_free(sb);
+        return;
+    }
+
+    if (!r->conf || !r->sessname || !*r->sessname)
+        return;                    /* nowhere to keep a nameless session's set */
+
+    /* Build the name/text arrays the encoder wants. */
+    {
+        char **names = snewn(r->count, char *);
+        char **texts = snewn(r->count, char *);
+        char *value;
+
+        for (int i = 0; i < r->count; i++) {
+            names[i] = r->items[i].name;
+            texts[i] = r->items[i].text;
+        }
+        value = quick_input_list_encode(names, texts, r->count);
+        conf_set_str(r->conf, CONF_quick_input, value);
+        sfree(value);
+        sfree(names);
+        sfree(texts);
+    }
+
+    /* Persist the session's config, so the change survives a restart. */
+    {
+        char *errmsg = save_settings(r->sessname, r->conf);
+        if (errmsg)
+            sfree(errmsg);
+    }
+}
+
+/*
+ * The `Change Settings' box applies its edits to the very same Conf the
+ * active session already holds (its pointer never changes), so the
+ * session quick input row can't tell from the pointer that its
+ * CONF_quick_input has been rewritten. After such an Apply we drop the
+ * cached items and lay the row out again, which re-reads them.
+ */
+static void quick_session_row_reload(void)
+{
+    int i;
+
+    for (i = 0; i < g_quick_session.count; i++) {
+        sfree(g_quick_session.items[i].name);
+        sfree(g_quick_session.items[i].text);
+    }
+    sfree(g_quick_session.items);
+    g_quick_session.items = NULL;
+    g_quick_session.count = 0;
+    g_quick_session.loaded = false;
+    g_quick_session.dirty = true;
+    tab_relayout();
 }
 
 /* Replace the item at `idx', which must be in range. */
-static void quick_input_set(int idx, const char *name, const char *text)
+static void quick_input_set(struct quick_row *r, int idx, const char *name,
+                            const char *text)
 {
-    sfree(g_quick[idx].name);
-    g_quick[idx].name = dupstr(name);
-    sfree(g_quick[idx].text);
-    g_quick[idx].text = dupstr(text);
-    g_quick_dirty = true;
+    sfree(r->items[idx].name);
+    r->items[idx].name = dupstr(name);
+    sfree(r->items[idx].text);
+    r->items[idx].text = dupstr(text);
+    r->dirty = true;
 }
 
 /* Add an item at the end of the list; returns its index, or -1 when the
  * list is full. */
-static int quick_input_add(const char *name, const char *text)
+static int quick_input_add(struct quick_row *r, const char *name,
+                           const char *text)
 {
-    if (g_quick_count >= QUICK_MAX)
+    if (r->count >= QUICK_MAX)
         return -1;
 
-    g_quick = sresize(g_quick, g_quick_count + 1, struct quick_input);
-    g_quick[g_quick_count].name = dupstr(name);
-    g_quick[g_quick_count].text = dupstr(text);
-    g_quick_dirty = true;
-    return g_quick_count++;
+    r->items = sresize(r->items, r->count + 1, struct quick_input);
+    r->items[r->count].name = dupstr(name);
+    r->items[r->count].text = dupstr(text);
+    r->dirty = true;
+    return r->count++;
 }
 
 /* Remove the item at `idx'. */
-static void quick_input_delete_at(int idx)
+static void quick_input_delete_at(struct quick_row *r, int idx)
 {
-    if (idx < 0 || idx >= g_quick_count)
+    if (idx < 0 || idx >= r->count)
         return;
 
-    sfree(g_quick[idx].name);
-    sfree(g_quick[idx].text);
-    for (int i = idx; i + 1 < g_quick_count; i++)
-        g_quick[i] = g_quick[i + 1];
-    g_quick_count--;
-    g_quick_dirty = true;
+    sfree(r->items[idx].name);
+    sfree(r->items[idx].text);
+    for (int i = idx; i + 1 < r->count; i++)
+        r->items[i] = r->items[i + 1];
+    r->count--;
+    r->dirty = true;
 }
 
 /* Move the item at `from' to `to', shifting the ones in between. */
-static void quick_input_move(int from, int to)
+static void quick_input_move(struct quick_row *r, int from, int to)
 {
     struct quick_input moved;
 
-    if (from == to || from < 0 || from >= g_quick_count ||
-        to < 0 || to >= g_quick_count)
+    if (from == to || from < 0 || from >= r->count ||
+        to < 0 || to >= r->count)
         return;
 
-    moved = g_quick[from];
+    moved = r->items[from];
     if (from < to) {
         for (int i = from; i < to; i++)
-            g_quick[i] = g_quick[i + 1];
+            r->items[i] = r->items[i + 1];
     } else {
         for (int i = from; i > to; i--)
-            g_quick[i] = g_quick[i - 1];
+            r->items[i] = r->items[i - 1];
     }
-    g_quick[to] = moved;
-    g_quick_dirty = true;
+    r->items[to] = moved;
+    r->dirty = true;
 }
 
 /*
@@ -2214,12 +2337,15 @@ static bool quick_panel_focus_ok(void)
      * before the click finishes, so keep them active while focus is on
      * them; picking an item hands the focus back afterwards.
      */
-    if (g_quick_combo &&
-        (f == g_quick_combo || IsChild(g_quick_combo, f)))
-        return true;
-    for (int i = 0; i < g_quick_btn_count; i++)
-        if (g_quick_btn[i] && f == g_quick_btn[i])
+    for (int r = 0; r < 2; r++) {
+        struct quick_row *row = &g_quick_rows[r];
+
+        if (row->combo && (f == row->combo || IsChild(row->combo, f)))
             return true;
+        for (int i = 0; i < row->btn_count; i++)
+            if (row->btns[i] && f == row->btns[i])
+                return true;
+    }
     return false;
 }
 
@@ -2233,145 +2359,143 @@ static void quick_panel_update_enabled(void)
     bool ok = quick_panel_focus_ok();
     int want = ok ? 1 : 0;
 
-    if (g_quick_items_enabled == want)
-        return;
-    g_quick_items_enabled = want;
+    for (int r = 0; r < 2; r++) {
+        struct quick_row *row = &g_quick_rows[r];
 
-    for (int i = 0; i < g_quick_btn_count; i++)
-        if (g_quick_btn[i] && IsWindow(g_quick_btn[i]))
-            EnableWindow(g_quick_btn[i], ok);
-    if (g_quick_combo && IsWindow(g_quick_combo))
-        EnableWindow(g_quick_combo, ok);
+        if (row->items_enabled == want)
+            continue;
+        row->items_enabled = want;
+
+        for (int i = 0; i < row->btn_count; i++)
+            if (row->btns[i] && IsWindow(row->btns[i]))
+                EnableWindow(row->btns[i], ok);
+        if (row->combo && IsWindow(row->combo))
+            EnableWindow(row->combo, ok);
+    }
 }
 
-/* Make the panel's fixed controls, once. */
-static void quick_panel_create(void)
+/* Make a row's fixed controls, once. */
+static void quick_panel_create(struct quick_row *row)
 {
     wchar_t *label;
 
     if (!tab_frame_hwnd)
         return;
 
-    if (!g_quick_edit_btn) {
+    if (!row->edit_btn) {
         label = i18n_lookup_w("Edit...");
         if (!label)
             label = dup_mb_to_wc(DEFAULT_CODEPAGE, "Edit...");
-        g_quick_edit_btn = CreateWindowExW(
+        row->edit_btn = CreateWindowExW(
             0, L"BUTTON", label ? label : L"",
             WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
             0, 0, 10, 10, tab_frame_hwnd, NULL, hinst, NULL);
         sfree(label);
-        if (g_quick_edit_btn)
-            SendMessageW(g_quick_edit_btn, WM_SETFONT,
+        if (row->edit_btn)
+            SendMessageW(row->edit_btn, WM_SETFONT,
                          (WPARAM)tab_label_font(), FALSE);
     }
 
-    if (!g_quick_combo) {
-        g_quick_combo = CreateWindowExW(
+    if (!row->combo) {
+        row->combo = CreateWindowExW(
             0, L"COMBOBOX", NULL,
             WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_HASSTRINGS |
             WS_VSCROLL,
             0, 0, 10, 100, tab_frame_hwnd, NULL, hinst, NULL);
-        if (g_quick_combo)
-            SendMessageW(g_quick_combo, WM_SETFONT,
+        if (row->combo)
+            SendMessageW(row->combo, WM_SETFONT,
                          (WPARAM)tab_label_font(), FALSE);
-        g_quick_items_enabled = -1;
+        row->items_enabled = -1;
     }
 }
 
 /* Make sure there is a button for the first `n' items. */
-static HWND quick_item_button(int n)
+static HWND quick_item_button(struct quick_row *row, int n)
 {
-    if (n >= g_quick_btn_count) {
-        int old = g_quick_btn_count;
+    if (n >= row->btn_count) {
+        int old = row->btn_count;
 
-        g_quick_btn = sresize(g_quick_btn, n + 1, HWND);
+        row->btns = sresize(row->btns, n + 1, HWND);
         for (int i = old; i <= n; i++) {
-            g_quick_btn[i] = CreateWindowExW(
+            row->btns[i] = CreateWindowExW(
                 0, L"BUTTON", L"",
                 WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
                 0, 0, 10, 10, tab_frame_hwnd, NULL, hinst, NULL);
-            if (g_quick_btn[i])
-                SendMessageW(g_quick_btn[i], WM_SETFONT,
+            if (row->btns[i])
+                SendMessageW(row->btns[i], WM_SETFONT,
                              (WPARAM)tab_label_font(), FALSE);
         }
-        g_quick_btn_count = n + 1;
-        g_quick_items_enabled = -1;
+        row->btn_count = n + 1;
+        row->items_enabled = -1;
     }
-    return g_quick_btn[n];
+    return row->btns[n];
 }
 
 /* Put the items that have no button into the drop-down list. */
-static void quick_combo_fill(int first)
+static void quick_combo_fill(struct quick_row *row, int first)
 {
     int i;
 
-    if (!g_quick_combo)
+    if (!row->combo)
         return;
 
-    SendMessageW(g_quick_combo, CB_RESETCONTENT, 0, 0);
-    for (i = first; i < g_quick_count; i++) {
-        wchar_t *wname = dup_mb_to_wc(CP_UTF8, g_quick[i].name);
+    SendMessageW(row->combo, CB_RESETCONTENT, 0, 0);
+    for (i = first; i < row->count; i++) {
+        wchar_t *wname = dup_mb_to_wc(CP_UTF8, row->items[i].name);
         LRESULT pos;
 
         if (!wname)
             continue;
-        pos = SendMessageW(g_quick_combo, CB_ADDSTRING, 0, (LPARAM)wname);
+        pos = SendMessageW(row->combo, CB_ADDSTRING, 0, (LPARAM)wname);
         if (pos != CB_ERR)
-            SendMessageW(g_quick_combo, CB_SETITEMDATA, pos, (LPARAM)i);
+            SendMessageW(row->combo, CB_SETITEMDATA, pos, (LPARAM)i);
         sfree(wname);
     }
     /*
      * Nothing stays selected: picking the same item twice has to send it
      * twice, and a selection left behind would not.
      */
-    SendMessageW(g_quick_combo, CB_SETCURSEL, (WPARAM)-1, 0);
+    SendMessageW(row->combo, CB_SETCURSEL, (WPARAM)-1, 0);
 }
 
-/* Take the whole row off the screen. */
-static void quick_panel_hide(void)
+/* Take one row off the screen. */
+static void quick_row_hide(struct quick_row *row)
 {
     int i;
 
-    if (g_quick_edit_btn)
-        ShowWindow(g_quick_edit_btn, SW_HIDE);
-    for (i = 0; i < g_quick_btn_count; i++)
-        if (g_quick_btn[i])
-            ShowWindow(g_quick_btn[i], SW_HIDE);
-    if (g_quick_combo)
-        ShowWindow(g_quick_combo, SW_HIDE);
+    if (row->edit_btn)
+        ShowWindow(row->edit_btn, SW_HIDE);
+    for (i = 0; i < row->btn_count; i++)
+        if (row->btns[i])
+            ShowWindow(row->btns[i], SW_HIDE);
+    if (row->combo)
+        ShowWindow(row->combo, SW_HIDE);
 
-    g_quick_shown = 0;
-    g_quick_combo_shown = false;
-    g_quick_h = 0;
-    SetRectEmpty(&g_quick_label_rect);
+    row->shown = 0;
+    row->combo_shown = false;
+    row->height = 0;
+    SetRectEmpty(&row->label_rect);
 }
 
-/* The caption shown at the left-hand end of the row, as a wide string. */
-static wchar_t *quick_caption_wide(void)
+/* The caption shown at the left-hand end of a row, as a wide string. */
+static wchar_t *quick_caption_wide(struct quick_row *row)
 {
-    return dup_mb_to_wc(CP_UTF8, i18n_or("Quick input:"));
+    if (row == &g_quick_session)
+        return dup_mb_to_wc(CP_UTF8, i18n_or("Session quick input:"));
+    return dup_mb_to_wc(CP_UTF8, i18n_or("Shared quick input:"));
 }
 
 /*
- * Lay the panel out for a frame client area `cw' wide whose bottom edge
- * is at `ch', and set g_quick_h to the height it takes from the bottom
- * (0 when it is hidden). The row reads: the caption, then the items in
- * their own order - each with a button just wide as its name needs - then
- * the drop-down of the items that did not fit, and the "Edit..." button at
- * the very end. When every item fits, there is nothing left over and the
- * drop-down is not shown at all, so the buttons get its width.
- *
- * Called from tab_update_layout, which then puts the batch input panel
- * above it.
+ * Place one row's item buttons between `x0' and `limit', with their top at
+ * `y' and height `btn_h'. Returns how many were shown.
  */
-static int quick_place_buttons(HDC hdc, int x0, int limit,
-                               int y, int btn_h, int gap)
+static int quick_place_buttons(struct quick_row *row, HDC hdc, int x0,
+                               int limit, int y, int btn_h, int gap)
 {
     int x = x0, shown = 0;
 
-    for (int i = 0; i < g_quick_count; i++) {
-        wchar_t *wname = dup_mb_to_wc(CP_UTF8, g_quick[i].name);
+    for (int i = 0; i < row->count; i++) {
+        wchar_t *wname = dup_mb_to_wc(CP_UTF8, row->items[i].name);
         SIZE sz;
         int w;
 
@@ -2386,31 +2510,38 @@ static int quick_place_buttons(HDC hdc, int x0, int limit,
             break;
         }
 
-        if (!quick_item_button(i)) {
+        if (!quick_item_button(row, i)) {
             sfree(wname);
             break;
         }
-        SetWindowTextW(g_quick_btn[i], wname);
-        SetWindowPos(g_quick_btn[i], NULL, x, y, w, btn_h,
+        SetWindowTextW(row->btns[i], wname);
+        SetWindowPos(row->btns[i], NULL, x, y, w, btn_h,
                      SWP_NOZORDER | SWP_NOACTIVATE);
-        ShowWindow(g_quick_btn[i], SW_SHOW);
-        InvalidateRect(g_quick_btn[i], NULL, TRUE);
+        ShowWindow(row->btns[i], SW_SHOW);
+        InvalidateRect(row->btns[i], NULL, TRUE);
         x += w + gap;
         shown++;
         sfree(wname);
     }
 
     /* Buttons left over from a wider window go away again. */
-    for (int i = shown; i < g_quick_btn_count; i++)
-        if (g_quick_btn[i])
-            ShowWindow(g_quick_btn[i], SW_HIDE);
+    for (int i = shown; i < row->btn_count; i++)
+        if (row->btns[i])
+            ShowWindow(row->btns[i], SW_HIDE);
 
     return shown;
 }
 
-static void quick_panel_layout(int x0, int cw, int ch)
+/*
+ * Lay one row out across a strip `cw' wide whose bottom edge is at
+ * `bottom'. The row reads: the caption, then the items in their own order
+ * - each with a button just as wide as its name needs - then the drop-down
+ * of the items that did not fit, and the "Edit..." button at the very end.
+ * When every item fits, there is nothing left over and the drop-down is
+ * not shown at all, so the buttons get its width. Returns the height used.
+ */
+static int quick_row_layout(struct quick_row *row, int x0, int cw, int bottom)
 {
-    bool show = gui_prefs_get()->quick_input_show;
     bool need_combo;
     int pad, btn_h, gap, x, y, edit_w, combo_w, capw, limit, shown;
     wchar_t *caption;
@@ -2419,37 +2550,9 @@ static void quick_panel_layout(int x0, int cw, int ch)
     HFONT oldfont;
     TEXTMETRICW tm;
 
-    if (!tab_frame_hwnd)
-        return;
+    quick_inputs_load(row);
 
-    quick_inputs_load();
-
-    if (!show) {
-        quick_panel_hide();
-        return;
-    }
-
-    quick_panel_create();
-
-    /*
-     * Keep the row's controls using the current DPI's font. The font is
-     * rebuilt when the window moves to a monitor of another scale, and
-     * a re-layout is the natural moment to hand the new one over (the
-     * panel is not a child of any tab, so a tab switch alone would
-     * otherwise leave it with the old one).
-     */
-    {
-        HFONT font = tab_label_font();
-        int j;
-
-        if (g_quick_edit_btn && IsWindow(g_quick_edit_btn))
-            SendMessageW(g_quick_edit_btn, WM_SETFONT, (WPARAM)font, FALSE);
-        if (g_quick_combo && IsWindow(g_quick_combo))
-            SendMessageW(g_quick_combo, WM_SETFONT, (WPARAM)font, FALSE);
-        for (j = 0; j < g_quick_btn_count; j++)
-            if (g_quick_btn[j] && IsWindow(g_quick_btn[j]))
-                SendMessageW(g_quick_btn[j], WM_SETFONT, (WPARAM)font, FALSE);
-    }
+    quick_panel_create(row);
 
     pad = tab_scale(4);
     gap = tab_scale(4);
@@ -2462,11 +2565,31 @@ static void quick_panel_layout(int x0, int cw, int ch)
     if (btn_h < tm.tmHeight + tab_scale(6))
         btn_h = tm.tmHeight + tab_scale(6);
 
-    g_quick_h = btn_h + 2 * pad;
-    y = ch - g_quick_h + pad;
+    row->height = btn_h + 2 * pad;
+    y = bottom - row->height + pad;
+
+    /*
+     * Keep the row's controls using the current DPI's font. The font is
+     * rebuilt when the window moves to a monitor of another scale, and
+     * a re-layout is the natural moment to hand the new one over (the
+     * panel is not a child of any tab, so a tab switch alone would
+     * otherwise leave it with the old one).
+     */
+    {
+        HFONT font = tab_label_font();
+        int j;
+
+        if (row->edit_btn && IsWindow(row->edit_btn))
+            SendMessageW(row->edit_btn, WM_SETFONT, (WPARAM)font, FALSE);
+        if (row->combo && IsWindow(row->combo))
+            SendMessageW(row->combo, WM_SETFONT, (WPARAM)font, FALSE);
+        for (j = 0; j < row->btn_count; j++)
+            if (row->btns[j] && IsWindow(row->btns[j]))
+                SendMessageW(row->btns[j], WM_SETFONT, (WPARAM)font, FALSE);
+    }
 
     /* Leftmost: the caption for the row. */
-    caption = quick_caption_wide();
+    caption = quick_caption_wide(row);
     if (caption)
         GetTextExtentPoint32W(hdc, caption, (int)wcslen(caption), &sz);
     else
@@ -2474,10 +2597,10 @@ static void quick_panel_layout(int x0, int cw, int ch)
     capw = sz.cx + tab_scale(6);
     sfree(caption);
 
-    g_quick_label_rect.left = x0 + pad;
-    g_quick_label_rect.right = x0 + pad + capw;
-    g_quick_label_rect.top = y;
-    g_quick_label_rect.bottom = y + btn_h;
+    row->label_rect.left = x0 + pad;
+    row->label_rect.right = x0 + pad + capw;
+    row->label_rect.top = y;
+    row->label_rect.bottom = y + btn_h;
 
     /*
      * Rightmost: the button that opens the item editor. Its width is
@@ -2486,25 +2609,25 @@ static void quick_panel_layout(int x0, int cw, int ch)
      * for the button's frame.
      */
     edit_w = tab_scale(52);
-    if (g_quick_edit_btn) {
+    if (row->edit_btn) {
         wchar_t label[128];
 
-        GetWindowTextW(g_quick_edit_btn, label, lenof(label));
+        GetWindowTextW(row->edit_btn, label, lenof(label));
         label[lenof(label) - 1] = L'\0';
         GetTextExtentPoint32W(hdc, label, (int)wcslen(label), &sz);
         if (sz.cx + tab_scale(22) > edit_w)
             edit_w = sz.cx + tab_scale(22);
 
-        SetWindowPos(g_quick_edit_btn, NULL, x0 + cw - pad - edit_w, y,
+        SetWindowPos(row->edit_btn, NULL, x0 + cw - pad - edit_w, y,
                      edit_w, btn_h, SWP_NOZORDER | SWP_NOACTIVATE);
-        ShowWindow(g_quick_edit_btn, SW_SHOW);
-        InvalidateRect(g_quick_edit_btn, NULL, TRUE);
+        ShowWindow(row->edit_btn, SW_SHOW);
+        InvalidateRect(row->edit_btn, NULL, TRUE);
     }
 
     /* The items take everything between the caption and the button. */
     x = x0 + pad + capw + gap;
     limit = x0 + cw - pad - edit_w - gap;
-    shown = quick_place_buttons(hdc, x, limit, y, btn_h, gap);
+    shown = quick_place_buttons(row, hdc, x, limit, y, btn_h, gap);
 
     /*
      * If they all fit there is nothing for the drop-down to offer, and it
@@ -2512,7 +2635,7 @@ static void quick_panel_layout(int x0, int cw, int ch)
      * just before the edit button, and the items are laid out again in
      * what is left.
      */
-    need_combo = (shown < g_quick_count);
+    need_combo = (shown < row->count);
     if (need_combo) {
         combo_w = tab_scale(150);
         if (combo_w > (cw - 2 * pad) / 3)
@@ -2521,18 +2644,18 @@ static void quick_panel_layout(int x0, int cw, int ch)
             combo_w = tab_scale(60);
 
         limit -= combo_w + gap;
-        shown = quick_place_buttons(hdc, x, limit, y, btn_h, gap);
+        shown = quick_place_buttons(row, hdc, x, limit, y, btn_h, gap);
 
-        if (g_quick_combo) {
-            SetWindowPos(g_quick_combo, NULL,
+        if (row->combo) {
+            SetWindowPos(row->combo, NULL,
                          x0 + cw - pad - edit_w - gap - combo_w, y,
                          combo_w, btn_h + tab_scale(140),
                          SWP_NOZORDER | SWP_NOACTIVATE);
-            ShowWindow(g_quick_combo, SW_SHOW);
-            InvalidateRect(g_quick_combo, NULL, TRUE);
+            ShowWindow(row->combo, SW_SHOW);
+            InvalidateRect(row->combo, NULL, TRUE);
         }
-    } else if (g_quick_combo) {
-        ShowWindow(g_quick_combo, SW_HIDE);
+    } else if (row->combo) {
+        ShowWindow(row->combo, SW_HIDE);
     }
 
     SelectObject(hdc, oldfont);
@@ -2543,35 +2666,115 @@ static void quick_panel_layout(int x0, int cw, int ch)
      * that changes, so that an open list is not reset by an unrelated
      * relayout.
      */
-    if (g_quick_dirty || need_combo != g_quick_combo_shown ||
-        shown != g_quick_shown)
-        quick_combo_fill(need_combo ? shown : g_quick_count);
+    if (row->dirty || need_combo != row->combo_shown || shown != row->shown)
+        quick_combo_fill(row, need_combo ? shown : row->count);
 
-    g_quick_combo_shown = need_combo;
-    g_quick_shown = shown;
-    g_quick_dirty = false;
+    row->combo_shown = need_combo;
+    row->shown = shown;
+    row->dirty = false;
+
+    return row->height;
+}
+
+/*
+ * Lay both rows out in the strip of the frame `cw' wide whose bottom edge
+ * is at `ch', and set g_quick_h to the height the pair takes from the
+ * bottom (0 when hidden). The session row sits above the global one.
+ *
+ * Called from tab_update_layout, which then puts the batch input panel
+ * above them.
+ */
+static void quick_panel_layout(int x0, int cw, int ch)
+{
+    bool show = gui_prefs_get()->quick_input_show;
+    const char *active_sess;
+    Conf *session_conf;
+    int ses_h, glob_h;
+
+    if (!tab_frame_hwnd)
+        return;
+
+    if (!g_quick_inited) {
+        quick_row_init(&g_quick_global);
+        quick_row_init(&g_quick_session);
+        g_quick_inited = true;
+    }
+
+    /*
+     * The session row follows the active tab: its items come out of that
+     * session's own config (CONF_quick_input). When the tab or its config
+     * changes, the row is re-read.
+     */
+    active_sess = (tab_active >= 0 && tab_active < tab_count &&
+                   tab_list[tab_active]) ?
+        tab_list[tab_active]->sessname : NULL;
+    session_conf = (tab_active >= 0 && tab_active < tab_count &&
+                    tab_list[tab_active]) ?
+        tab_list[tab_active]->conf : NULL;
+    if ((active_sess != g_quick_session.sessname &&
+         (active_sess == NULL || g_quick_session.sessname == NULL ||
+          strcmp(active_sess, g_quick_session.sessname))) ||
+        session_conf != g_quick_session.conf) {
+        for (int i = 0; i < g_quick_session.count; i++) {
+            sfree(g_quick_session.items[i].name);
+            sfree(g_quick_session.items[i].text);
+        }
+        sfree(g_quick_session.items);
+        sfree(g_quick_session.sessname);
+        g_quick_session.items = NULL;
+        g_quick_session.count = 0;
+        g_quick_session.sessname = active_sess ? dupstr(active_sess) : NULL;
+        g_quick_session.conf = session_conf;
+        g_quick_session.loaded = false;
+        g_quick_session.dirty = true;
+    }
+
+    if (!show) {
+        quick_row_hide(&g_quick_global);
+        quick_row_hide(&g_quick_session);
+        g_quick_h = 0;
+        g_quick_glob_h = 0;
+        return;
+    }
+
+    /* The global row is the lower one, against the frame's bottom edge. */
+    glob_h = quick_row_layout(&g_quick_global, x0, cw, ch);
+
+    /* The session row sits directly above it. */
+    ses_h = quick_row_layout(&g_quick_session, x0, cw, ch - glob_h);
+
+    g_quick_h = glob_h + ses_h;
+    g_quick_glob_h = glob_h;
     quick_panel_update_enabled();
 }
 
-/* Paint the quick input row's caption (the controls paint themselves). */
-static void quick_panel_paint(HDC hdc)
+/* Paint a quick input row's caption (the controls paint themselves). */
+static void quick_row_paint(struct quick_row *row, HDC hdc)
 {
     HFONT oldf;
     wchar_t *caption;
 
-    if (g_quick_h <= 0 || !tab_frame_hwnd)
+    if (!tab_frame_hwnd || row->height <= 0)
         return;
-    caption = quick_caption_wide();
+    caption = quick_caption_wide(row);
     if (!caption)
         return;
 
     oldf = SelectObject(hdc, tab_label_font());
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, GetSysColor(COLOR_BTNTEXT));
-    DrawTextW(hdc, caption, -1, &g_quick_label_rect,
+    DrawTextW(hdc, caption, -1, &row->label_rect,
               DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     SelectObject(hdc, oldf);
     sfree(caption);
+}
+
+static void quick_panel_paint(HDC hdc)
+{
+    if (!tab_frame_hwnd)
+        return;
+    quick_row_paint(&g_quick_session, hdc);
+    quick_row_paint(&g_quick_global, hdc);
 }
 
 /* ===== Tunnel management panel =====
@@ -3197,15 +3400,19 @@ static void frame_update_panel_fonts(void)
         if (h && IsWindow(h))
             SendMessageW(h, WM_SETFONT, (WPARAM)font, FALSE);
     }
-    if (g_quick_edit_btn && IsWindow(g_quick_edit_btn))
-        SendMessageW(g_quick_edit_btn, WM_SETFONT, (WPARAM)font, FALSE);
-    if (g_quick_combo && IsWindow(g_quick_combo))
-        SendMessageW(g_quick_combo, WM_SETFONT, (WPARAM)font, FALSE);
-    for (i = 0; i < g_quick_btn_count; i++) {
-        HWND h = g_quick_btn[i];
+    for (int r = 0; r < 2; r++) {
+        struct quick_row *row = &g_quick_rows[r];
 
-        if (h && IsWindow(h))
-            SendMessageW(h, WM_SETFONT, (WPARAM)font, FALSE);
+        if (row->edit_btn && IsWindow(row->edit_btn))
+            SendMessageW(row->edit_btn, WM_SETFONT, (WPARAM)font, FALSE);
+        if (row->combo && IsWindow(row->combo))
+            SendMessageW(row->combo, WM_SETFONT, (WPARAM)font, FALSE);
+        for (i = 0; i < row->btn_count; i++) {
+            HWND h = row->btns[i];
+
+            if (h && IsWindow(h))
+                SendMessageW(h, WM_SETFONT, (WPARAM)font, FALSE);
+        }
     }
     if (g_tunnel_hwnd && IsWindow(g_tunnel_hwnd)) {
         for (i = 0; i < (int)lenof(tun_ids); i++) {
@@ -3225,18 +3432,27 @@ static void frame_update_panel_fonts(void)
  * right, and the buttons add, change and remove items. Items are dragged
  * up and down in the list to put them in another order. The set is
  * written out when the box closes, whatever it was used for.
+ *
+ * The same box edits either row: the row it was opened on is carried in
+ * the dialogue's user data.
  */
+
+static struct quick_row *quick_dlg_row(HWND hwnd)
+{
+    return (struct quick_row *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+}
 
 /* Fill the fields from item `idx', or clear them when it is -1. */
 static void quick_dlg_show_item(HWND hwnd, int idx)
 {
+    struct quick_row *row = quick_dlg_row(hwnd);
     wchar_t *w;
 
-    if (idx >= 0 && idx < g_quick_count) {
-        w = dup_mb_to_wc(CP_UTF8, g_quick[idx].name);
+    if (idx >= 0 && idx < row->count) {
+        w = dup_mb_to_wc(CP_UTF8, row->items[idx].name);
         SetDlgItemTextW(hwnd, IDC_QUICK_NAME, w ? w : L"");
         sfree(w);
-        w = dup_mb_to_wc(CP_UTF8, g_quick[idx].text);
+        w = dup_mb_to_wc(CP_UTF8, row->items[idx].text);
         SetDlgItemTextW(hwnd, IDC_QUICK_TEXT, w ? w : L"");
         sfree(w);
     } else {
@@ -3248,11 +3464,12 @@ static void quick_dlg_show_item(HWND hwnd, int idx)
 /* Rebuild the list, selecting entry `select' if it is in range. */
 static void quick_dlg_fill(HWND hwnd, int select)
 {
+    struct quick_row *row = quick_dlg_row(hwnd);
     HWND list = GetDlgItem(hwnd, IDC_QUICK_LIST);
 
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
-    for (int i = 0; i < g_quick_count; i++) {
-        wchar_t *wname = dup_mb_to_wc(CP_UTF8, g_quick[i].name);
+    for (int i = 0; i < row->count; i++) {
+        wchar_t *wname = dup_mb_to_wc(CP_UTF8, row->items[i].name);
         LRESULT pos;
 
         pos = SendMessageW(list, LB_ADDSTRING, 0, (LPARAM)(wname ? wname : L""));
@@ -3261,7 +3478,7 @@ static void quick_dlg_fill(HWND hwnd, int select)
         sfree(wname);
     }
 
-    if (select >= 0 && select < g_quick_count) {
+    if (select >= 0 && select < row->count) {
         SendMessageW(list, LB_SETCURSEL, select, 0);
         quick_dlg_show_item(hwnd, select);
     } else {
@@ -3309,11 +3526,14 @@ static int quick_dlg_row_at(HWND list, int x, int y)
  * leave it selected. */
 static void quick_dlg_move_item(HWND list, int from, int to)
 {
+    struct quick_row *row = quick_dlg_row(GetParent(list));
     wchar_t label[256];
     int i;
 
+    if (!row)
+        return;
     if (from == to || from < 0 || to < 0 ||
-        from >= g_quick_count || to >= g_quick_count)
+        from >= row->count || to >= row->count)
         return;
     if (SendMessageW(list, LB_GETTEXTLEN, from, 0) >=
         (LRESULT)lenof(label))
@@ -3324,11 +3544,11 @@ static void quick_dlg_move_item(HWND list, int from, int to)
     SendMessageW(list, LB_INSERTSTRING, to, (LPARAM)label);
     /* The rows are in array order again: bring the item data back into
      * step with them. */
-    for (i = 0; i < g_quick_count; i++)
+    for (i = 0; i < row->count; i++)
         SendMessageW(list, LB_SETITEMDATA, i, (LPARAM)i);
     SendMessageW(list, LB_SETCURSEL, to, 0);
 
-    quick_input_move(from, to);
+    quick_input_move(row, from, to);
 }
 
 static LRESULT CALLBACK quick_list_proc(HWND hwnd, UINT message,
@@ -3393,15 +3613,21 @@ static INT_PTR CALLBACK QuickEditProc(HWND hwnd, UINT msg, WPARAM wParam,
         static const struct { int id; const char *text; } labels[] = {
             {IDC_QUICK_NAME_LABEL, "Name:"},
             {IDC_QUICK_TEXT_LABEL, "Text:"},
-            {IDC_QUICK_HINT, "Drag to reorder."},
+            {IDC_QUICK_HINT, "Items (drag to reorder):"},
             {IDC_QUICK_NEW, "New"},
-            {IDC_QUICK_SAVE, "Save"},
+            {IDC_QUICK_SAVE, "Modify"},
             {IDC_QUICK_DEL, "Delete"},
             {IDCANCEL, "Close"},
         };
+        struct quick_row *row = (struct quick_row *)lParam;
         wchar_t *w;
 
-        w = i18n_lookup_w("Quick Input Items");
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)row);
+
+        w =
+            i18n_lookup_w(row == &g_quick_session ?
+                          "Session Quick Input Items" :
+                          "Shared Quick Input Items");
         if (w) {
             SetWindowTextW(hwnd, w);
             sfree(w);
@@ -3422,13 +3648,15 @@ static INT_PTR CALLBACK QuickEditProc(HWND hwnd, UINT msg, WPARAM wParam,
                 list, GWLP_WNDPROC, (LONG_PTR)quick_list_proc);
         }
 
-        quick_inputs_load();
-        quick_dlg_fill(hwnd, g_quick_count > 0 ? 0 : -1);
-        quick_dlg_show_item(hwnd, g_quick_count > 0 ? 0 : -1);
+        quick_inputs_load(row);
+        quick_dlg_fill(hwnd, row->count > 0 ? 0 : -1);
+        quick_dlg_show_item(hwnd, row->count > 0 ? 0 : -1);
         return 1;
       }
 
-      case WM_COMMAND:
+      case WM_COMMAND: {
+        struct quick_row *row = quick_dlg_row(hwnd);
+
         switch (LOWORD(wParam)) {
           case IDC_QUICK_LIST:
             if (HIWORD(wParam) == LBN_SELCHANGE)
@@ -3466,10 +3694,10 @@ static INT_PTR CALLBACK QuickEditProc(HWND hwnd, UINT msg, WPARAM wParam,
             name = dup_wc_to_mb(CP_UTF8, wname, "?");
             text = dup_wc_to_mb(CP_UTF8, wtext, "?");
 
-            if (idx >= 0 && idx < g_quick_count) {
-                quick_input_set(idx, name, text);
+            if (idx >= 0 && idx < row->count) {
+                quick_input_set(row, idx, name, text);
             } else {
-                idx = quick_input_add(name, text);
+                idx = quick_input_add(row, name, text);
                 if (idx < 0)
                     message_box_i18n(hwnd,
                                      "No room for another item.",
@@ -3487,12 +3715,12 @@ static INT_PTR CALLBACK QuickEditProc(HWND hwnd, UINT msg, WPARAM wParam,
           case IDC_QUICK_DEL: {
             int idx = quick_dlg_selected(hwnd);
 
-            if (idx >= 0 && idx < g_quick_count) {
-                quick_input_delete_at(idx);
-                quick_dlg_fill(hwnd, idx < g_quick_count ?
-                               idx : g_quick_count - 1);
-                quick_dlg_show_item(hwnd, idx < g_quick_count ?
-                                    idx : g_quick_count - 1);
+            if (idx >= 0 && idx < row->count) {
+                quick_input_delete_at(row, idx);
+                quick_dlg_fill(hwnd, idx < row->count ?
+                               idx : row->count - 1);
+                quick_dlg_show_item(hwnd, idx < row->count ?
+                                    idx : row->count - 1);
             }
             return 0;
           }
@@ -3508,37 +3736,47 @@ static INT_PTR CALLBACK QuickEditProc(HWND hwnd, UINT msg, WPARAM wParam,
             return 0;
 
           case IDCANCEL:
-            quick_inputs_save();
+            if (row)
+                quick_inputs_save(row);
             EndDialog(hwnd, 1);
             return 0;
         }
         return 0;
+      }
 
-      case WM_CLOSE:
-        quick_inputs_save();
+      case WM_CLOSE: {
+        struct quick_row *row = quick_dlg_row(hwnd);
+
+        if (row)
+            quick_inputs_save(row);
         EndDialog(hwnd, 1);
         return 0;
+      }
     }
     return 0;
 }
 
-/* The panel's "Edit..." button: the item editor, then rebuild the row. */
-static void open_quick_input_dialog(void)
+/*
+ * A row's "Edit..." button, and the configuration box's menu items: show
+ * the item editor for a row, then rebuild the row. `owner' is the window
+ * the dialogue should be modal to.
+ */
+static void open_quick_input_dialog(HWND owner, struct quick_row *row)
 {
-    if (!tab_frame_hwnd)
+    if (!owner)
         return;
 
-    quick_inputs_load();
-    EnableWindow(tab_frame_hwnd, 0);
+    quick_inputs_load(row);
+    EnableWindow(owner, 0);
     ShinyModalPumpBegin();
-    DialogBox(hinst, MAKEINTRESOURCE(IDD_QUICKBOX), tab_frame_hwnd,
-              QuickEditProc);
+    DialogBoxParam(hinst, MAKEINTRESOURCE(IDD_QUICKBOX), owner,
+                   QuickEditProc, (LPARAM)row);
     ShinyModalPumpEnd();
-    EnableWindow(tab_frame_hwnd, 1);
-    SetActiveWindow(tab_frame_hwnd);
+    EnableWindow(owner, 1);
+    SetActiveWindow(owner);
 
-    quick_inputs_save();
-    g_quick_dirty = true;
+    quick_inputs_save(row);
+    row->dirty = true;
     tab_relayout();
 
     /* Closing the box leaves the keyboard on the frame; give it back to
@@ -6340,6 +6578,21 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         }
 
         /*
+         * And between the two quick input rows: the session row sits
+         * above the global one, so the split is at the top of the lower
+         * (global) row.
+         */
+        if (g_quick_h > g_quick_glob_h) {
+            RECT sep;
+
+            sep.left = main_left;
+            sep.top = fr.bottom - g_quick_glob_h;
+            sep.right = fr.right;
+            sep.bottom = sep.top + 1;
+            FillRect(hdc, &sep, GetSysColorBrush(COLOR_3DSHADOW));
+        }
+
+        /*
          * Mark the pane belonging to the active session: every pane's
          * terminal window is inset inside its slot, so filling the slot
          * in the highlight colour shows as a border around that one (the
@@ -6837,37 +7090,44 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         }
 
         /*
-         * The quick input panel: its "Edit..." button, the five items
+         * The quick input panel: each row's "Edit..." button, the items
          * with a button of their own, and the drop-down of the rest.
          * Picking an item sends its text to whatever had the keyboard
          * (see quick_input_apply).
          */
         if (ctl) {
-            if (ctl == g_quick_edit_btn && HIWORD(wParam) == BN_CLICKED) {
-                open_quick_input_dialog();
-                return 0;
-            }
-            for (int i = 0; i < g_quick_shown && i < g_quick_count; i++) {
-                if (ctl == g_quick_btn[i] &&
+            for (int r = 0; r < 2; r++) {
+                struct quick_row *row = &g_quick_rows[r];
+
+                if (ctl == row->edit_btn &&
                     HIWORD(wParam) == BN_CLICKED) {
-                    quick_input_apply(g_quick[i].text);
+                    open_quick_input_dialog(tab_frame_hwnd, row);
                     return 0;
                 }
-            }
-            if (ctl == g_quick_combo && HIWORD(wParam) == CBN_SELCHANGE) {
-                LRESULT sel = SendMessageW(g_quick_combo, CB_GETCURSEL, 0, 0);
-
-                if (sel != CB_ERR) {
-                    int idx = (int)SendMessageW(g_quick_combo,
-                                                CB_GETITEMDATA, sel, 0);
-
-                    if (idx >= 0 && idx < g_quick_count)
-                        quick_input_apply(g_quick[idx].text);
-                    /* Forget the choice, so that picking it again sends
-                     * it again. */
-                    SendMessageW(g_quick_combo, CB_SETCURSEL, (WPARAM)-1, 0);
+                for (int i = 0; i < row->shown && i < row->count; i++) {
+                    if (ctl == row->btns[i] &&
+                        HIWORD(wParam) == BN_CLICKED) {
+                        quick_input_apply(row->items[i].text);
+                        return 0;
+                    }
                 }
-                return 0;
+                if (ctl == row->combo && HIWORD(wParam) == CBN_SELCHANGE) {
+                    LRESULT sel = SendMessageW(row->combo,
+                                               CB_GETCURSEL, 0, 0);
+
+                    if (sel != CB_ERR) {
+                        int idx = (int)SendMessageW(row->combo,
+                                                    CB_GETITEMDATA, sel, 0);
+
+                        if (idx >= 0 && idx < row->count)
+                            quick_input_apply(row->items[idx].text);
+                        /* Forget the choice, so that picking it again
+                         * sends it again. */
+                        SendMessageW(row->combo, CB_SETCURSEL,
+                                     (WPARAM)-1, 0);
+                    }
+                    return 0;
+                }
             }
         }
 
@@ -7196,11 +7456,13 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         g_batch_h = 0;
         g_tunnel_hwnd = NULL;
         g_tunnel_contents_valid = false;
-        g_quick_edit_btn = NULL;
-        g_quick_combo = NULL;
-        g_quick_btn = NULL;
-        g_quick_btn_count = 0;
-        g_quick_shown = 0;
+        for (int r = 0; r < 2; r++) {
+            g_quick_rows[r].edit_btn = NULL;
+            g_quick_rows[r].combo = NULL;
+            g_quick_rows[r].btns = NULL;
+            g_quick_rows[r].btn_count = 0;
+            g_quick_rows[r].shown = 0;
+        }
         g_quick_h = 0;
 
         if (!g_quitting) {
@@ -9508,6 +9770,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             /* The tunnel panel lists the session's configured tunnels. */
             if (g_tunnel_visible)
                 tunnel_panel_reload();
+
+            /*
+             * Apply may have rewritten this session's quick input items;
+             * re-read them into the bottom panel.
+             */
+            quick_session_row_reload();
 
             /* Screen size changed ? */
             if (conf_get_int(wgs->conf, CONF_height) !=

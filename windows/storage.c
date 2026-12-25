@@ -539,6 +539,95 @@ void write_setting_i(settings_w *handle, const char *key, int value)
     }
 }
 
+/*
+ * The session file line that holds a session's quick input items. It is
+ * not a Conf setting, so it must be listed in extra_session_keys above to
+ * survive a save from the configuration box.
+ */
+#define SESSION_QUICK_INPUT_KEY "QuickInput"
+
+/*
+ * Lines whose keys are not part of a Conf, but which some feature keeps
+ * in the session file anyway. They must survive a save from the
+ * configuration box, which otherwise rewrites the whole file from the
+ * Conf and would silently drop them.
+ */
+static const char *const extra_session_keys[] = {
+    "QuickInput",
+};
+
+/*
+ * Does the session body `body' already contain a line for `key'?
+ */
+static bool session_body_has_key(strbuf *body, const char *key)
+{
+    const char *p = body->s, *end = body->s + body->len;
+    size_t keylen = strlen(key);
+
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t linelen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+
+        if (linelen > keylen && p[keylen] == '=' &&
+            !memcmp(p, key, keylen))
+            return true;
+
+        if (!nl)
+            break;
+        p = nl + 1;
+    }
+    return false;
+}
+
+/*
+ * If `body' (about to be written to `path') does not already carry one of
+ * the extra settings keys, and the existing file at `path' does, append
+ * that line to `body' so the setting is carried across.
+ */
+static void preserve_extra_session_lines(const char *path, strbuf *body)
+{
+    HANDLE f;
+    strbuf *old;
+    char buf[4096];
+    DWORD got;
+
+    f = CreateFile(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                   NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE)
+        return;                        /* nothing to preserve */
+
+    old = strbuf_new();
+    while (ReadFile(f, buf, sizeof(buf), &got, NULL) && got > 0)
+        put_data(old, buf, got);
+    CloseHandle(f);
+
+    for (size_t i = 0; i < lenof(extra_session_keys); i++) {
+        const char *p = old->s, *end = old->s + old->len;
+        size_t keylen = strlen(extra_session_keys[i]);
+
+        if (session_body_has_key(body, extra_session_keys[i]))
+            continue;
+        while (p < end) {
+            const char *nl = memchr(p, '\n', (size_t)(end - p));
+            size_t linelen = nl ? (size_t)(nl - p) + 1 : (size_t)(end - p);
+
+            if (linelen > keylen && p[keylen] == '=' &&
+                !memcmp(p, extra_session_keys[i], keylen)) {
+                put_data(body, p, linelen);
+                if (body->s[body->len - 1] != '\n')
+                    put_byte(body, '\n');
+                break;
+            }
+
+            if (!nl)
+                break;
+            p += linelen;
+        }
+    }
+
+    strbuf_free(old);
+}
+
 void close_settings_w(settings_w *handle)
 {
     /*
@@ -548,6 +637,15 @@ void close_settings_w(settings_w *handle)
      */
     char *tmp = appdata_subpath(SESSIONS_TEMPFILE);
     bool ok = false;
+
+    /*
+     * The generic saver only knows about the settings that live in a
+     * Conf, so anything else kept in the session file (the session's
+     * quick input items, for one) would be dropped on every save from
+     * the configuration box. Carry those lines across from the file we
+     * are about to replace.
+     */
+    preserve_extra_session_lines(handle->path, handle->body);
 
     if (tmp) {
         HANDLE f = CreateFile(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
@@ -1724,6 +1822,123 @@ strbuf *read_quick_inputs(void)
 void write_quick_inputs(strbuf *data)
 {
     write_arrangement_file(QUICK_INPUTS, data);
+}
+
+/*
+ * Encoding for the quick input items kept in CONF_quick_input.
+ *
+ * The items are a run of records separated by ',', each record being the
+ * percent-encoded name, then ':', then the percent-encoded text the item
+ * sends. Percent-encoding every byte that is not a plain alphanumeric (or
+ * '.', '_', '-') means a record can hold any byte at all, separators
+ * included, and still be read back exactly.
+ * ====================================================================== */
+
+static bool sq_encode_safe(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+}
+
+static void sq_encode_field(strbuf *sb, const char *s)
+{
+    static const char hex[] = "0123456789ABCDEF";
+
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+
+        if (sq_encode_safe(c)) {
+            put_byte(sb, c);
+        } else {
+            put_byte(sb, '%');
+            put_byte(sb, hex[c >> 4]);
+            put_byte(sb, hex[c & 0xF]);
+        }
+    }
+}
+
+static int sq_hexval(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+/* Decode one percent-encoded field from `p' up to (not including) `end'. */
+static char *sq_decode_field(const char *p, const char *end)
+{
+    strbuf *sb = strbuf_new();
+
+    while (p < end) {
+        if (*p == '%' && p + 2 < end) {
+            int hi = sq_hexval(p[1]), lo = sq_hexval(p[2]);
+
+            if (hi >= 0 && lo >= 0) {
+                put_byte(sb, (char)((hi << 4) | lo));
+                p += 3;
+                continue;
+            }
+        }
+        put_byte(sb, *p++);
+    }
+
+    return strbuf_to_str(sb);
+}
+
+/*
+ * Build the encoded value for CONF_quick_input from a list of items. The
+ * caller frees the result.
+ */
+char *quick_input_list_encode(char **names, char **texts, int count)
+{
+    strbuf *sb = strbuf_new();
+
+    for (int i = 0; i < count; i++) {
+        if (i)
+            put_byte(sb, ',');
+        sq_encode_field(sb, names[i]);
+        put_byte(sb, ':');
+        sq_encode_field(sb, texts[i]);
+    }
+
+    return strbuf_to_str(sb);
+}
+
+/*
+ * Parse a CONF_quick_input value into a fresh list of items (the caller
+ * frees the strings and the arrays with sfree). Malformed records are
+ * skipped.
+ */
+void quick_input_list_decode(const char *value,
+                             char ***names, char ***texts, int *count)
+{
+    const char *p = value ? value : "";
+
+    *names = NULL;
+    *texts = NULL;
+    *count = 0;
+
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        const char *rec_end = comma ? comma : p + strlen(p);
+        const char *colon = memchr(p, ':', (size_t)(rec_end - p));
+
+        if (colon) {
+            char *name = sq_decode_field(p, colon);
+            char *text = sq_decode_field(colon + 1, rec_end);
+
+            *names = sresize(*names, *count + 1, char *);
+            *texts = sresize(*texts, *count + 1, char *);
+            (*names)[*count] = name;
+            (*texts)[*count] = text;
+            (*count)++;
+        }
+
+        if (!comma)
+            break;
+        p = comma + 1;
+    }
 }
 
 /*

@@ -31,6 +31,252 @@ static void preferences_handler(dlgcontrol *ctrl, dlgparam *dlg,
     }
 }
 
+/*
+ * The Quick Input page. The items are the ones the bottom panel shows for
+ * this profile; they live in CONF_quick_input as one encoded string, so
+ * they are loaded and saved with the rest of the profile's settings.
+ */
+struct quickpanel_data {
+    Conf *conf;                        /* the configuration being edited */
+    dlgcontrol *listbox;
+    dlgcontrol *namebox;
+    dlgcontrol *textbox;
+    dlgcontrol *newbutton;
+    dlgcontrol *savebutton;
+    dlgcontrol *delbutton;
+    char **names;
+    char **texts;
+    int count;
+    int selected;                      /* item being edited, or -1 */
+};
+
+static void quickpanel_clear_items(struct quickpanel_data *qp)
+{
+    for (int i = 0; i < qp->count; i++) {
+        sfree(qp->names[i]);
+        sfree(qp->texts[i]);
+    }
+    sfree(qp->names);
+    sfree(qp->texts);
+    qp->names = NULL;
+    qp->texts = NULL;
+    qp->count = 0;
+}
+
+static void quickpanel_freefn(void *vdata)
+{
+    struct quickpanel_data *qp = (struct quickpanel_data *)vdata;
+
+    quickpanel_clear_items(qp);
+}
+
+/* Read the encoded items out of the Conf into the in-memory list. */
+static void quickpanel_reload(struct quickpanel_data *qp)
+{
+    quickpanel_clear_items(qp);
+    qp->selected = -1;
+    quick_input_list_decode(conf_get_str(qp->conf, CONF_quick_input),
+                            &qp->names, &qp->texts, &qp->count);
+}
+
+/* Write the in-memory list back into the Conf, encoded as one string. */
+static void quickpanel_store(struct quickpanel_data *qp)
+{
+    char *value = quick_input_list_encode(qp->names, qp->texts, qp->count);
+
+    conf_set_str(qp->conf, CONF_quick_input, value);
+    sfree(value);
+}
+
+/* Show the item list, selecting entry `select' (or none if negative). */
+static void quickpanel_fill(struct quickpanel_data *qp, dlgparam *dlg,
+                            int select)
+{
+    dlg_update_start(qp->listbox, dlg);
+    dlg_listbox_clear(qp->listbox, dlg);
+    for (int i = 0; i < qp->count; i++)
+        dlg_listbox_addwithid(qp->listbox, dlg, qp->names[i], i);
+    if (select >= 0 && select < qp->count)
+        dlg_listbox_select(qp->listbox, dlg, select);
+    dlg_update_done(qp->listbox, dlg);
+}
+
+/* Put item `idx' (or nothing) into the edit boxes. */
+static void quickpanel_edit_item(struct quickpanel_data *qp, dlgparam *dlg,
+                                 int idx)
+{
+    qp->selected = idx;
+    if (idx >= 0 && idx < qp->count) {
+        dlg_editbox_set(qp->namebox, dlg, qp->names[idx]);
+        dlg_editbox_set(qp->textbox, dlg, qp->texts[idx]);
+    } else {
+        dlg_editbox_set(qp->namebox, dlg, "");
+        dlg_editbox_set(qp->textbox, dlg, "");
+    }
+}
+
+/*
+ * True if the edit boxes hold something not yet saved: a fresh item
+ * partly filled in, or a change to the item currently selected.
+ */
+static bool quickpanel_has_unsaved(struct quickpanel_data *qp, dlgparam *dlg)
+{
+    char *name = dlg_editbox_get(qp->namebox, dlg);
+    char *text = dlg_editbox_get(qp->textbox, dlg);
+    bool unsaved;
+
+    if (qp->selected >= 0 && qp->selected < qp->count) {
+        int sel = dlg_listbox_index(qp->listbox, dlg);
+        int idx = (sel >= 0) ? dlg_listbox_getid(qp->listbox, dlg, sel) : -1;
+
+        if (idx < 0 || idx >= qp->count)
+            unsaved = (name[0] != '\0' || text[0] != '\0');
+        else
+            unsaved = strcmp(name, qp->names[idx]) != 0 ||
+                strcmp(text, qp->texts[idx]) != 0;
+    } else {
+        unsaved = (name[0] != '\0' || text[0] != '\0');
+    }
+
+    sfree(name);
+    sfree(text);
+    return unsaved;
+}
+
+static void quickpanel_handler(dlgcontrol *ctrl, dlgparam *dlg,
+                               void *data, int event)
+{
+    struct quickpanel_data *qp = (struct quickpanel_data *)ctrl->context.p;
+
+    /* The Conf being edited is handed to us with every event. */
+    qp->conf = (Conf *)data;
+
+    if (event == EVENT_REFRESH) {
+        if (ctrl == qp->listbox) {
+            quickpanel_reload(qp);
+            quickpanel_fill(qp, dlg, -1);
+            quickpanel_edit_item(qp, dlg, -1);
+        }
+    } else if (event == EVENT_SELCHANGE) {
+        /* A click on the list puts that item into the edit boxes. */
+        if (ctrl == qp->listbox) {
+            int sel = dlg_listbox_index(ctrl, dlg);
+
+            if (sel >= 0)
+                quickpanel_edit_item(qp, dlg,
+                                     dlg_listbox_getid(ctrl, dlg, sel));
+        }
+    } else if (event == EVENT_VALCHANGE) {
+        /*
+         * The list was just reordered, by dragging a row. Rebuild the
+         * item array to match the list's new order, and save it.
+         */
+        if (ctrl == qp->listbox) {
+            int n = qp->count;
+            char **names = snewn(n, char *);
+            char **texts = snewn(n, char *);
+
+            for (int i = 0; i < n; i++) {
+                int old = dlg_listbox_getid(ctrl, dlg, i);
+                bool ok = (old >= 0 && old < n);
+
+                names[i] = ok ? qp->names[old] : dupstr("");
+                texts[i] = ok ? qp->texts[old] : dupstr("");
+            }
+            sfree(qp->names);
+            sfree(qp->texts);
+            qp->names = names;
+            qp->texts = texts;
+
+            quickpanel_store(qp);
+
+            {
+                int sel = dlg_listbox_index(ctrl, dlg);
+
+                qp->selected = (sel >= 0) ?
+                    dlg_listbox_getid(ctrl, dlg, sel) : -1;
+            }
+            quickpanel_edit_item(qp, dlg, qp->selected);
+        }
+    } else if (event == EVENT_ACTION) {
+        if (ctrl == qp->newbutton) {
+            /*
+             * Starting a new item would drop whatever is typed but not
+             * saved, so make sure that is what the user wants.
+             */
+            if (quickpanel_has_unsaved(qp, dlg) &&
+                !dlg_confirm_msg(dlg, "Quick Input Items",
+                                 "The item you have typed has not been saved. "
+                                 "Discard it and start a new one?"))
+                return;
+            quickpanel_edit_item(qp, dlg, -1);
+        } else if (ctrl == qp->savebutton) {
+            char *name = dlg_editbox_get(qp->namebox, dlg);
+            char *text = dlg_editbox_get(qp->textbox, dlg);
+            int sel = dlg_listbox_index(qp->listbox, dlg);
+            int idx = (sel >= 0) ?
+                dlg_listbox_getid(qp->listbox, dlg, sel) : -1;
+
+            if (!name[0]) {
+                dlg_error_msg(dlg, "Give the item a name.");
+            } else if (idx >= 0 && idx < qp->count) {
+                sfree(qp->names[idx]);
+                sfree(qp->texts[idx]);
+                qp->names[idx] = name;
+                qp->texts[idx] = text;
+                name = text = NULL;
+                quickpanel_store(qp);
+                quickpanel_fill(qp, dlg, idx);
+                qp->selected = idx;
+            } else if (qp->count < 99) {
+                int idx = qp->count;
+
+                qp->names = sresize(qp->names, qp->count + 1, char *);
+                qp->texts = sresize(qp->texts, qp->count + 1, char *);
+                qp->names[idx] = name;
+                qp->texts[idx] = text;
+                name = text = NULL;
+                qp->count++;
+                qp->selected = idx;
+                quickpanel_store(qp);
+                quickpanel_fill(qp, dlg, idx);
+            } else {
+                dlg_error_msg(dlg, "No room for another item.");
+            }
+            sfree(name);
+            sfree(text);
+        }
+    }
+}
+
+static void quick_delete_handler(dlgcontrol *ctrl, dlgparam *dlg,
+                                 void *data, int event)
+{
+    struct quickpanel_data *qp = (struct quickpanel_data *)ctrl->context.p;
+
+    qp->conf = (Conf *)data;
+
+    if (event == EVENT_ACTION) {
+        int sel = dlg_listbox_index(qp->listbox, dlg);
+        int i = (sel >= 0) ? dlg_listbox_getid(qp->listbox, dlg, sel) : -1;
+
+        if (i < 0) {
+            dlg_beep(dlg);
+        } else {
+            sfree(qp->names[i]);
+            sfree(qp->texts[i]);
+            for (; i + 1 < qp->count; i++) {
+                qp->names[i] = qp->names[i + 1];
+                qp->texts[i] = qp->texts[i + 1];
+            }
+            qp->count--;
+            quickpanel_store(qp);
+            quickpanel_fill(qp, dlg, -1);
+            qp->selected = -1;
+        }
+    }
+}
+
 static void help_handler(dlgcontrol *ctrl, dlgparam *dlg,
                          void *data, int event)
 {
@@ -386,5 +632,79 @@ void win_setup_config_box(struct controlbox *b, HWND *hwndp, bool has_help,
                      FILTER_ALL_FILES, false, "Select X authority file",
                      HELPCTX(ssh_tunnels_xauthority),
                      conf_filesel_handler, I(CONF_xauthfile));
+    }
+
+    /*
+     * The Quick Input page. The items are the ones the panel at the
+     * bottom of the window shows for the saved session currently chosen
+     * in the Sessions page; they live in that session's own
+     * configuration file, so they are edited here directly rather than
+     * through a Conf setting. When no session is chosen (the unnamed
+     * default), the page is empty and does nothing.
+     */
+    {
+        struct quickpanel_data *qp = (struct quickpanel_data *)
+            ctrl_alloc_with_free(b, sizeof(struct quickpanel_data),
+                                 quickpanel_freefn);
+
+        qp->listbox = NULL;
+        qp->namebox = NULL;
+        qp->textbox = NULL;
+        qp->newbutton = NULL;
+        qp->savebutton = NULL;
+        qp->delbutton = NULL;
+        qp->names = NULL;
+        qp->texts = NULL;
+        qp->count = 0;
+        qp->selected = -1;
+        qp->conf = NULL;
+
+        ctrl_settitle(b, "Quick Input",
+                      "Quick input items shown in this session's panel");
+        s = ctrl_getset(b, "Quick Input", "items", NULL);
+
+        /*
+         * The item list across the full width, then the name field, then
+         * the text to send, each below its own caption so the fields all
+         * line up at the same left edge, and the buttons along the bottom.
+         * The list is a drag list, so its rows can be reordered by
+         * dragging; it is tall both to fill the page height and to scroll
+         * once there are more items than fit.
+         */
+        c = ctrl_draglist(s, "Items (drag to reorder):", NO_SHORTCUT,
+                          HELPCTX(no_help), quickpanel_handler, P(qp));
+        c->column = 0;
+        c->listbox.height = 10;
+        c->listbox.nobuttons = true;   /* reordered by dragging */
+        qp->listbox = c;
+
+        ctrl_text(s, "Name:", HELPCTX(no_help));
+        c = ctrl_editbox(s, NULL, NO_SHORTCUT, 100, HELPCTX(no_help),
+                         quickpanel_handler, P(qp), P(NULL));
+        qp->namebox = c;
+
+        ctrl_text(s, "Text:", HELPCTX(no_help));
+        c = ctrl_editbox_multiline(s, NULL, 10, HELPCTX(no_help),
+                                   quickpanel_handler, P(qp), P(NULL));
+        qp->textbox = c;
+
+        ctrl_columns(s, 3, 33, 34, 33);
+
+        c = ctrl_pushbutton(s, "New", NO_SHORTCUT, HELPCTX(no_help),
+                            quickpanel_handler, P(qp));
+        c->column = 0;
+        qp->newbutton = c;
+
+        c = ctrl_pushbutton(s, "Modify", NO_SHORTCUT, HELPCTX(no_help),
+                            quickpanel_handler, P(qp));
+        c->column = 1;
+        qp->savebutton = c;
+
+        c = ctrl_pushbutton(s, "Delete", NO_SHORTCUT, HELPCTX(no_help),
+                            quick_delete_handler, P(qp));
+        c->column = 2;
+        qp->delbutton = c;
+
+        ctrl_columns(s, 1, 100);
     }
 }

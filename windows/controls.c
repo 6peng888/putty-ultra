@@ -2104,6 +2104,7 @@ void prefslist(struct prefslist *hdl, struct ctlpos *cp, int lines,
                const char *stext, int sid, int listid, int upbid, int dnbid)
 {
     const static int percents[] = { 5, 75, 20 };
+    const static int nobtn_percents[] = { 0, 100, 0 };
     RECT r;
     int xpos, percent = 0, i;
     int listheight = LISTHEIGHT + (lines - 1) * LISTINCREMENT;
@@ -2135,9 +2136,10 @@ void prefslist(struct prefslist *hdl, struct ctlpos *cp, int lines,
 
     for (i=0; i<3; i++) {
         int left, wid;
+        const int *pc = hdl->nobuttons ? nobtn_percents : percents;
         xpos = (cp->width + GAPBETWEEN) * percent / 100;
         left = xpos + GAPBETWEEN;
-        percent += percents[i];
+        percent += pc[i];
         xpos = (cp->width + GAPBETWEEN) * percent / 100;
         wid = xpos - left;
 
@@ -2148,7 +2150,8 @@ void prefslist(struct prefslist *hdl, struct ctlpos *cp, int lines,
             r.top = cp->ypos; r.bottom = listheight;
             HWND ctl = doctl(cp, r, "LISTBOX",
                              WS_CHILD | WS_VISIBLE | WS_TABSTOP |
-                             WS_VSCROLL | LBS_HASSTRINGS | LBS_USETABSTOPS,
+                             WS_VSCROLL | LBS_NOTIFY | LBS_HASSTRINGS |
+                             LBS_USETABSTOPS,
                              WS_EX_CLIENTEDGE,
                              "", listid);
             p_MakeDragList(ctl);
@@ -2156,9 +2159,13 @@ void prefslist(struct prefslist *hdl, struct ctlpos *cp, int lines,
           }
 
           case 2:
-            /* The "Up" and "Down" buttons. */
+            /* The "Up" and "Down" buttons (or small arrows), unless the
+             * list is reordered by dragging alone. */
             /* XXX worry about accelerators if we have more than one
              * prefslist on a panel */
+            if (hdl->nobuttons)
+                break;
+
             r.left = left; r.right = wid;
             r.top = cp->ypos + buttonpos; r.bottom = PUSHBTNHEIGHT;
             doctl(cp, r, "BUTTON",
@@ -2773,6 +2780,38 @@ void winctrl_layout(struct dlgparam *dp, struct winctrls *wc,
             }
             break;
           case CTRL_EDITBOX:
+            if (ctrl->editbox.multiline) {
+                /*
+                 * A multi-line text area: an optional caption on its
+                 * own line, then a box `height' lines tall.
+                 */
+                int lines = ctrl->editbox.height;
+                int edh = EDITHEIGHT + (lines - 1) * STATICHEIGHT;
+                const char *mlabel = ctrl->label ?
+                    i18n_or(ctrl->label) : NULL;
+                RECT mr;
+
+                num_ids = 2;           /* static, edit */
+                if (mlabel) {
+                    mr.left = GAPBETWEEN;
+                    mr.top = pos.ypos;
+                    mr.right = cp->width;
+                    mr.bottom = STATICHEIGHT;
+                    doctl(&pos, mr, "STATIC", WS_CHILD | WS_VISIBLE,
+                          0, mlabel, base_id);
+                    pos.ypos += STATICHEIGHT + GAPWITHIN;
+                }
+                mr.left = GAPBETWEEN;
+                mr.top = pos.ypos;
+                mr.right = cp->width;
+                mr.bottom = edh;
+                doctl(&pos, mr, "EDIT",
+                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+                      ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+                      WS_EX_CLIENTEDGE, "", base_id+1);
+                pos.ypos += edh + GAPBETWEEN;
+                break;
+            }
             num_ids = 2;               /* static, edit */
             escaped = control_text(ctrl->label, ctrl->editbox.shortcut);
             shortcuts[nshortcuts++] = ctrl->editbox.shortcut;
@@ -2852,10 +2891,14 @@ void winctrl_layout(struct dlgparam *dp, struct winctrls *wc,
             if (ctrl->listbox.draglist) {
                 data = snew(struct prefslist);
                 num_ids = 4;
+                ((struct prefslist *)data)->nobuttons =
+                    ctrl->listbox.nobuttons;
                 prefslist(data, &pos, ctrl->listbox.height, escaped,
                           base_id, base_id+1, base_id+2, base_id+3);
-                shortcuts[nshortcuts++] = 'u';   /* Up */
-                shortcuts[nshortcuts++] = 'd';   /* Down */
+                if (!ctrl->listbox.nobuttons) {
+                    shortcuts[nshortcuts++] = 'u';   /* Up */
+                    shortcuts[nshortcuts++] = 'd';   /* Down */
+                }
             } else if (ctrl->listbox.height == 0) {
                 /* Drop-down list. */
                 if (ctrl->listbox.percentwidth == 100) {
@@ -3222,6 +3265,8 @@ bool winctrl_handle_command(struct dlgparam *dp, UINT msg,
             int pret;
             pret = handle_prefslist(c->data, NULL, 0, (msg != WM_COMMAND),
                                     dp->hwnd, wParam, lParam);
+            if (msg == WM_COMMAND && HIWORD(wParam) == LBN_SELCHANGE)
+                ctrl->handler(ctrl, dp, dp->data, EVENT_SELCHANGE);
             if (pret & 2)
                 ctrl->handler(ctrl, dp, dp->data, EVENT_VALCHANGE);
             ret = pret & 1;
