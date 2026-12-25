@@ -543,7 +543,7 @@ static INT_PTR CALLBACK AboutProc(HWND hwnd, UINT msg,
             char *text = dupprintf(
                 "PuTTYgen\r\n\r\n%s\r\n\r\n%s%s\r\n\r\n%s",
                 ver, patched_text, buildinfo_text,
-                "\251 " SHORT_COPYRIGHT_DETAILS ". All rights reserved.");
+                "\302\251 " SHORT_COPYRIGHT_DETAILS ". All rights reserved.");
             wchar_t *wtext = dup_mb_to_wc(CP_UTF8, text);
 
             sfree(patched_text);

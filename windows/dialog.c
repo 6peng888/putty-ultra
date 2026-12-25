@@ -477,10 +477,14 @@ static INT_PTR CALLBACK AboutProc(HWND hwnd, UINT msg,
         char *text = dupprintf(
             "%s\r\n\r\n%s\r\n\r\n%s%s\r\n\r\n%s",
             appname, ver, patched_text, buildinfo_text,
-            "\251 " SHORT_COPYRIGHT_DETAILS ". All rights reserved.");
+            "\302\251 " SHORT_COPYRIGHT_DETAILS ". All rights reserved.");
         sfree(patched_text);
         sfree(buildinfo_text);
-        SetDlgItemText(hwnd, IDA_TEXT, text);
+        {
+            wchar_t *wtext = dup_mb_to_wc(CP_UTF8, text);
+            SetDlgItemTextW(hwnd, IDA_TEXT, wtext);
+            sfree(wtext);
+        }
         MakeDlgItemBorderless(hwnd, IDA_TEXT);
         sfree(text);
         return 1;
