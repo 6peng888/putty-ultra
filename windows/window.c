@@ -86,6 +86,24 @@
 /* Maximum number of sessions on saved-session submenu */
 #define MENU_SAVED_MAX ((IDM_SAVED_MAX-IDM_SAVED_MIN) / MENU_SAVED_STEP)
 
+/*
+ * Ids for the hosts read from ~/.ssh/config that appear under a
+ * separator at the bottom of the "+" button's session lists.
+ */
+#define IDM_SSHCFG_MIN 0x8000
+#define IDM_SSHCFG_MAX 0x9000
+#define IDM_SSHCFG_SPLITS_LR_MIN 0x9000
+#define IDM_SSHCFG_SPLITS_TB_MIN 0xA000
+#define IDM_SSHCFG_SPLITS_MAX 0xB000
+#define MENU_SSHCFG_MAX ((IDM_SSHCFG_MAX - IDM_SSHCFG_MIN) / \
+                         MENU_SAVED_STEP)
+#define MENU_SSHCFG_SPLITS_LR_MAX ((IDM_SSHCFG_SPLITS_TB_MIN - \
+                                    IDM_SSHCFG_SPLITS_LR_MIN) / \
+                                   MENU_SAVED_STEP)
+#define MENU_SSHCFG_SPLITS_TB_MAX ((IDM_SSHCFG_SPLITS_MAX - \
+                                    IDM_SSHCFG_SPLITS_TB_MIN) / \
+                                   MENU_SAVED_STEP)
+
 #define WM_IGNORE_CLIP (WM_APP + 2)
 #define WM_GOT_CLIPDATA (WM_APP + 4)
 #define WM_TAB_RELAYOUT (WM_APP + 9)   /* posted by frame_set_title, see below */
@@ -5729,6 +5747,514 @@ static int saved_order_rank(const struct saved_order *so, const char *key)
     return INT_MAX;                    /* not mentioned: keep it last */
 }
 
+/*
+ * Hosts read from ~/.ssh/config for the "+" button's menus. They are
+ * not PuTTY saved sessions, so they stay out of sesslist and never
+ * appear in the session management panel. Only HostName (or the Host
+ * alias itself when HostName is absent), Port and User are taken from
+ * the config; every other setting comes from the "Default Settings"
+ * session.
+ */
+struct sshcfg_host {
+    char *alias;
+    char *hostname;
+    char *username;
+    int port;
+};
+
+struct sshcfg_option {
+    char *key;
+    char *value;
+};
+
+struct sshcfg_block {
+    bool global;               /* options before the first Host or Match */
+    bool match_block;          /* a Match block: never matches a Host */
+    char **patterns;
+    int npatterns;
+    struct sshcfg_option *opts;
+    int nopts;
+    size_t optsize;
+};
+
+static struct sshcfg_host *g_sshcfg_hosts;
+static int g_sshcfg_nhosts;
+
+static void sshcfg_clear_hosts(void)
+{
+    int i;
+
+    for (i = 0; i < g_sshcfg_nhosts; i++) {
+        sfree(g_sshcfg_hosts[i].alias);
+        sfree(g_sshcfg_hosts[i].hostname);
+        sfree(g_sshcfg_hosts[i].username);
+    }
+    sfree(g_sshcfg_hosts);
+    g_sshcfg_hosts = NULL;
+    g_sshcfg_nhosts = 0;
+}
+
+static char *sshcfg_config_path(void)
+{
+    const char *home = getenv("USERPROFILE");
+
+    if (!home || !*home)
+        home = getenv("HOME");
+    if (!home || !*home)
+        return NULL;
+    return dupcat(home, "\\.ssh\\config");
+}
+
+static const char *sshcfg_skip_ws(const char *p)
+{
+    while (*p && isspace((unsigned char)*p))
+        p++;
+    return p;
+}
+
+static char *sshcfg_read_keyword(const char **pp)
+{
+    const char *p = *pp;
+    strbuf *sb;
+
+    if (!*p || *p == '#')
+        return NULL;
+    sb = strbuf_new();
+    while (*p && !isspace((unsigned char)*p) && *p != '=' && *p != '#')
+        put_byte(sb, *p++);
+    *pp = p;
+    return strbuf_to_str(sb);
+}
+
+static char *sshcfg_read_word(const char **pp)
+{
+    const char *p = *pp;
+    strbuf *sb;
+    char quote = 0;
+
+    if (!*p || *p == '#')
+        return NULL;
+
+    sb = strbuf_new();
+    if (*p == '"' || *p == '\'') {
+        quote = *p++;
+        while (*p && *p != quote) {
+            if (*p == '\\' && p[1])
+                p++;
+            put_byte(sb, *p++);
+        }
+        if (*p == quote)
+            p++;
+    } else {
+        while (*p && !isspace((unsigned char)*p) && *p != '#') {
+            if (*p == '\\' && p[1])
+                p++;
+            put_byte(sb, *p++);
+        }
+    }
+    *pp = p;
+    return strbuf_to_str(sb);
+}
+
+static void sshcfg_free_words(char **words, int n)
+{
+    int i;
+
+    for (i = 0; i < n; i++)
+        sfree(words[i]);
+    sfree(words);
+}
+
+static void sshcfg_free_blocks(struct sshcfg_block *blocks, int nblocks)
+{
+    int i, j;
+
+    for (i = 0; i < nblocks; i++) {
+        sshcfg_free_words(blocks[i].patterns, blocks[i].npatterns);
+        for (j = 0; j < blocks[i].nopts; j++) {
+            sfree(blocks[i].opts[j].key);
+            sfree(blocks[i].opts[j].value);
+        }
+        sfree(blocks[i].opts);
+    }
+    sfree(blocks);
+}
+
+static struct sshcfg_block *sshcfg_add_block(struct sshcfg_block **blocks,
+                                             size_t *size, int *nblocks)
+{
+    struct sshcfg_block *b;
+
+    sgrowarray(*blocks, *size, *nblocks);
+    b = &(*blocks)[(*nblocks)++];
+    memset(b, 0, sizeof(*b));
+    return b;
+}
+
+static int sshcfg_match_pattern(const char *pat, const char *str)
+{
+    while (*pat) {
+        if (*pat == '*') {
+            while (*pat == '*')
+                pat++;
+            if (!*pat)
+                return true;
+            while (*str) {
+                if (sshcfg_match_pattern(pat, str))
+                    return true;
+                str++;
+            }
+            return false;
+        } else if (*pat == '?') {
+            if (!*str)
+                return false;
+            pat++;
+            str++;
+        } else {
+            if (!*str ||
+                tolower((unsigned char)*pat) !=
+                tolower((unsigned char)*str))
+                return false;
+            pat++;
+            str++;
+        }
+    }
+    return !*str;
+}
+
+static int sshcfg_block_matches(const struct sshcfg_block *b,
+                                const char *alias)
+{
+    int i;
+    bool matched = false;
+
+    if (b->global)
+        return true;
+    if (b->match_block)
+        return false;
+
+    for (i = 0; i < b->npatterns; i++) {
+        const char *pat = b->patterns[i];
+
+        if (*pat == '!') {
+            if (sshcfg_match_pattern(pat + 1, alias))
+                return false;
+        } else if (sshcfg_match_pattern(pat, alias)) {
+            matched = true;
+        }
+    }
+    return matched;
+}
+
+static int sshcfg_parse_port(const char *s)
+{
+    char *end;
+    long v;
+
+    if (!s || !*s)
+        return 0;
+    v = strtol(s, &end, 10);
+    if (*end || v <= 0 || v > 65535)
+        return 0;
+    return (int)v;
+}
+
+static char *sshcfg_expand_hostname(const char *value, const char *alias,
+                                    const char *username, int port)
+{
+    const char *p = value;
+    strbuf *sb = strbuf_new();
+
+    while (*p) {
+        if (*p != '%' || !p[1]) {
+            put_byte(sb, *p++);
+            continue;
+        }
+        p++;
+        switch (*p) {
+          case 'h':
+          case 'n':
+            put_data(sb, alias, strlen(alias));
+            break;
+          case 'r':
+            if (username && *username)
+                put_data(sb, username, strlen(username));
+            break;
+          case 'p': {
+            char num[16];
+            sprintf(num, "%d", port > 0 ? port : 22);
+            put_data(sb, num, strlen(num));
+            break;
+          }
+          case '%':
+            put_byte(sb, '%');
+            break;
+          default:
+            put_byte(sb, '%');
+            put_byte(sb, *p);
+            break;
+        }
+        p++;
+    }
+    return strbuf_to_str(sb);
+}
+
+static void sshcfg_reload_hosts(void)
+{
+    char *path;
+    Filename *fn;
+    FILE *fp;
+    char *line;
+    struct sshcfg_block *blocks = NULL;
+    size_t blocksize = 0;
+    int nblocks = 0;
+
+    sshcfg_clear_hosts();
+
+    path = sshcfg_config_path();
+    if (!path)
+        return;
+    fn = filename_from_str(path);
+    sfree(path);
+    fp = f_open(fn, "r", false);
+    filename_free(fn);
+    if (!fp)
+        return;
+
+    while ((line = fgetline(fp)) != NULL) {
+        const char *p = sshcfg_skip_ws(line);
+        char *keyword;
+        char **args = NULL;
+        size_t argsize = 0;
+        int nargs = 0;
+
+        if (!*p || *p == '#') {
+            sfree(line);
+            continue;
+        }
+
+        keyword = sshcfg_read_keyword(&p);
+        if (!keyword) {
+            sfree(line);
+            continue;
+        }
+
+        p = sshcfg_skip_ws(p);
+        if (*p == '=') {
+            p++;
+            p = sshcfg_skip_ws(p);
+        }
+
+        while (true) {
+            char *word;
+            p = sshcfg_skip_ws(p);
+            if (!*p || *p == '#')
+                break;
+            word = sshcfg_read_word(&p);
+            if (!word)
+                break;
+            sgrowarray(args, argsize, nargs);
+            args[nargs++] = word;
+        }
+
+        if (!stricmp(keyword, "Host")) {
+            struct sshcfg_block *b =
+                sshcfg_add_block(&blocks, &blocksize, &nblocks);
+            b->patterns = args;
+            b->npatterns = nargs;
+            args = NULL;
+            nargs = 0;
+        } else if (!stricmp(keyword, "Match")) {
+            sshcfg_add_block(&blocks, &blocksize, &nblocks)->match_block =
+                true;
+        } else if (!stricmp(keyword, "HostName") ||
+                   !stricmp(keyword, "User") ||
+                   !stricmp(keyword, "Port")) {
+            if (nargs > 0) {
+                struct sshcfg_block *b;
+
+                if (nblocks == 0) {
+                    b = sshcfg_add_block(&blocks, &blocksize, &nblocks);
+                    b->global = true;
+                } else {
+                    b = &blocks[nblocks - 1];
+                }
+                sgrowarray(b->opts, b->optsize, b->nopts);
+                b->opts[b->nopts].key = dupstr(keyword);
+                b->opts[b->nopts].value = dupstr(args[0]);
+                b->nopts++;
+            }
+        }
+
+        sshcfg_free_words(args, nargs);
+        sfree(keyword);
+        sfree(line);
+    }
+    fclose(fp);
+
+    {
+        char **aliases = NULL;
+        size_t aliasesize = 0;
+        int naliases = 0;
+        int i, j;
+
+        for (i = 0; i < nblocks; i++) {
+            struct sshcfg_block *b = &blocks[i];
+
+            if (b->global || b->match_block)
+                continue;
+            for (j = 0; j < b->npatterns; j++) {
+                const char *pat = b->patterns[j];
+                const char *q;
+                bool concrete = (*pat && *pat != '!');
+                int k;
+
+                if (concrete) {
+                    for (q = pat; *q; q++) {
+                        if (*q == '*' || *q == '?') {
+                            concrete = false;
+                            break;
+                        }
+                    }
+                }
+                if (!concrete)
+                    continue;
+                for (k = 0; k < naliases; k++) {
+                    if (!stricmp(aliases[k], pat))
+                        break;
+                }
+                if (k < naliases)
+                    continue;
+                sgrowarray(aliases, aliasesize, naliases);
+                aliases[naliases++] = dupstr(pat);
+            }
+        }
+
+        if (naliases > 0) {
+            g_sshcfg_hosts = snewn(naliases, struct sshcfg_host);
+            g_sshcfg_nhosts = 0;
+
+            for (i = 0; i < naliases; i++) {
+                const char *alias = aliases[i];
+                char *raw_host = NULL, *raw_user = NULL, *raw_port = NULL;
+                struct sshcfg_host *h = &g_sshcfg_hosts[g_sshcfg_nhosts];
+
+                for (j = 0; j < nblocks; j++) {
+                    struct sshcfg_block *b = &blocks[j];
+                    int k;
+
+                    if (!sshcfg_block_matches(b, alias))
+                        continue;
+                    for (k = 0; k < b->nopts; k++) {
+                        const char *key = b->opts[k].key;
+                        const char *val = b->opts[k].value;
+
+                        if (!stricmp(key, "HostName") && !raw_host)
+                            raw_host = dupstr(val);
+                        else if (!stricmp(key, "User") && !raw_user)
+                            raw_user = dupstr(val);
+                        else if (!stricmp(key, "Port") && !raw_port)
+                            raw_port = dupstr(val);
+                    }
+                }
+
+                h->alias = dupstr(alias);
+                h->username = raw_user;
+                h->port = raw_port ? sshcfg_parse_port(raw_port) : 0;
+                h->hostname = raw_host ?
+                    sshcfg_expand_hostname(raw_host, alias, raw_user,
+                                           h->port) :
+                    dupstr(alias);
+                sfree(raw_host);
+                sfree(raw_port);
+                g_sshcfg_nhosts++;
+            }
+        }
+
+        for (i = 0; i < naliases; i++)
+            sfree(aliases[i]);
+        sfree(aliases);
+    }
+
+    sshcfg_free_blocks(blocks, nblocks);
+}
+
+/*
+ * Append the ~/.ssh/config hosts to a menu, below a separator when
+ * anything else is already in it.
+ */
+static void append_sshcfg_menu(HMENU menu, UINT id_base, int max_entries)
+{
+    int limit, i;
+
+    if (g_sshcfg_nhosts <= 0)
+        return;
+
+    if (GetMenuItemCount(menu) > 0)
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+
+    limit = g_sshcfg_nhosts;
+    if (limit > max_entries)
+        limit = max_entries;
+
+    for (i = 0; i < limit; i++) {
+        wchar_t *label = dup_mb_to_wc(CP_UTF8, g_sshcfg_hosts[i].alias);
+
+        if (!label)
+            continue;
+        AppendMenuW(menu, MF_ENABLED, id_base + i * MENU_SAVED_STEP,
+                    label);
+        sfree(label);
+    }
+}
+
+/*
+ * Build the Conf for a ~/.ssh/config host: the "Default Settings"
+ * session supplies everything except the SSH protocol, HostName, Port
+ * and User read from the config.
+ */
+static Conf *sshcfg_conf_for_host(int idx)
+{
+    struct sshcfg_host *h;
+    Conf *conf;
+
+    if (idx < 0 || idx >= g_sshcfg_nhosts)
+        return NULL;
+    h = &g_sshcfg_hosts[idx];
+
+    conf = conf_new();
+    do_defaults(NULL, conf);
+    conf_set_int(conf, CONF_protocol, PROT_SSH);
+    conf_set_str(conf, CONF_host, h->hostname);
+    if (h->username && *h->username)
+        conf_set_str(conf, CONF_username, h->username);
+    if (h->port > 0)
+        conf_set_int(conf, CONF_port, h->port);
+    return conf;
+}
+
+static wchar_t *sshcfg_tab_name(int idx)
+{
+    if (idx < 0 || idx >= g_sshcfg_nhosts)
+        return NULL;
+    return dup_mb_to_wc(CP_UTF8, g_sshcfg_hosts[idx].alias);
+}
+
+static void open_sshcfg_host(int idx)
+{
+    Conf *conf = sshcfg_conf_for_host(idx);
+
+    if (!conf)
+        return;
+    {
+        wchar_t *tab_name = sshcfg_tab_name(idx);
+
+        prepare_session(conf);
+        new_session(conf, tab_name, NULL);
+        sfree(tab_name);
+    }
+}
+
 /* One item of the menu at some level of the folder tree. */
 struct saved_menu_item {
     char *path;       /* full path, with a '/' on the end of a folder's */
@@ -5834,7 +6360,7 @@ static void build_saved_menu_level(HMENU menu, UINT id_base,
 }
 
 static void build_savedsess_menu_base(HMENU menu, UINT id_base,
-                                      int max_entries)
+                                      int max_entries, bool show_empty)
 {
     struct saved_order so;
     int emitted = 0, limit;
@@ -5843,7 +6369,8 @@ static void build_savedsess_menu_base(HMENU menu, UINT id_base,
         continue;
 
     if (sesslist.nsessions <= 1) {
-        AppendMenu(menu, MF_GRAYED, id_base, "(No sessions)");
+        if (show_empty)
+            AppendMenu(menu, MF_GRAYED, id_base, "(No sessions)");
         return;
     }
 
@@ -5861,9 +6388,10 @@ static void build_savedsess_menu_base(HMENU menu, UINT id_base,
     saved_order_free(&so);
 }
 
-static void build_savedsess_menu(HMENU menu)
+static void build_savedsess_menu(HMENU menu, bool show_empty)
 {
-    build_savedsess_menu_base(menu, IDM_SAVED_MIN, MENU_SAVED_MAX);
+    build_savedsess_menu_base(menu, IDM_SAVED_MIN, MENU_SAVED_MAX,
+                              show_empty);
 }
 
 static void frame_build_saved_menu(void)
@@ -5873,12 +6401,13 @@ static void frame_build_saved_menu(void)
 
     get_sesslist(&sesslist, false);
     get_sesslist(&sesslist, true);
+    sshcfg_reload_hosts();
 
     /*
      * build_savedsess_menu() empties the menu and puts the saved sessions
      * in, so the entries added here go in afterwards, in front of them.
      */
-    build_savedsess_menu(frame_savedsess_menu);
+    build_savedsess_menu(frame_savedsess_menu, g_sshcfg_nhosts <= 0);
 
     /*
      * Opening a brand new session heads the list, set off by a line from
@@ -5890,6 +6419,9 @@ static void frame_build_saved_menu(void)
     if (sesslist.nsessions > 1)
         InsertMenuW(frame_savedsess_menu, 1, MF_BYPOSITION | MF_SEPARATOR,
                     0, NULL);
+
+    append_sshcfg_menu(frame_savedsess_menu, IDM_SSHCFG_MIN,
+                       MENU_SSHCFG_MAX);
 }
 
 /*
@@ -5947,11 +6479,18 @@ static void frame_popup_split_menu(HWND owner)
 
     get_sesslist(&sesslist, false);
     get_sesslist(&sesslist, true);
+    sshcfg_reload_hosts();
 
     sub_lr = CreatePopupMenu();
     sub_tb = CreatePopupMenu();
-    build_savedsess_menu_base(sub_lr, IDM_SPLITS_LR_MIN, MENU_SPLITS_MAX);
-    build_savedsess_menu_base(sub_tb, IDM_SPLITS_TB_MIN, MENU_SPLITS_MAX);
+    build_savedsess_menu_base(sub_lr, IDM_SPLITS_LR_MIN, MENU_SPLITS_MAX,
+                              g_sshcfg_nhosts <= 0);
+    build_savedsess_menu_base(sub_tb, IDM_SPLITS_TB_MIN, MENU_SPLITS_MAX,
+                              g_sshcfg_nhosts <= 0);
+    append_sshcfg_menu(sub_lr, IDM_SSHCFG_SPLITS_LR_MIN,
+                       MENU_SSHCFG_SPLITS_LR_MAX);
+    append_sshcfg_menu(sub_tb, IDM_SSHCFG_SPLITS_TB_MIN,
+                       MENU_SSHCFG_SPLITS_TB_MAX);
 
     menu = CreatePopupMenu();
     {
@@ -5978,15 +6517,43 @@ static void frame_popup_split_menu(HWND owner)
 
     {
         bool horizontal;
+        bool from_sshcfg = false;
         int p;
 
-        if (cmd >= IDM_SPLITS_LR_MIN && cmd < IDM_SPLITS_TB_MIN) {
+        if (cmd >= IDM_SSHCFG_SPLITS_LR_MIN &&
+            cmd < IDM_SSHCFG_SPLITS_TB_MIN) {
+            horizontal = false;
+            from_sshcfg = true;
+            p = (int)((cmd - IDM_SSHCFG_SPLITS_LR_MIN) / MENU_SAVED_STEP);
+        } else if (cmd >= IDM_SSHCFG_SPLITS_TB_MIN &&
+                   cmd < IDM_SSHCFG_SPLITS_MAX) {
+            horizontal = true;
+            from_sshcfg = true;
+            p = (int)((cmd - IDM_SSHCFG_SPLITS_TB_MIN) / MENU_SAVED_STEP);
+        } else if (cmd >= IDM_SPLITS_LR_MIN && cmd < IDM_SPLITS_TB_MIN) {
             horizontal = false;
             p = (int)((cmd - IDM_SPLITS_LR_MIN) / MENU_SAVED_STEP);
         } else if (cmd >= IDM_SPLITS_TB_MIN && cmd < IDM_SPLITS_MAX) {
             horizontal = true;
             p = (int)((cmd - IDM_SPLITS_TB_MIN) / MENU_SAVED_STEP);
         } else {
+            return;
+        }
+
+        if (from_sshcfg) {
+            Conf *c = sshcfg_conf_for_host(p);
+
+            if (c) {
+                wchar_t *tab_name = sshcfg_tab_name(p);
+                WinGuiSeat *newwgs;
+
+                prepare_session(c);
+                newwgs = new_session(c, tab_name, NULL);
+                sfree(tab_name);
+
+                if (prev_active && newwgs)
+                    split_pane_of(prev_active, newwgs, horizontal);
+            }
             return;
         }
 
@@ -7392,6 +7959,11 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
             tab_relayout();
             return 0;
         }
+        if (wParam >= IDM_SSHCFG_MIN && wParam < IDM_SSHCFG_MAX) {
+            int p = (int)((wParam - IDM_SSHCFG_MIN) / MENU_SAVED_STEP);
+            open_sshcfg_host(p);
+            return 0;
+        }
         if (wParam >= IDM_SAVED_MIN && wParam < IDM_SAVED_MAX) {
             int p = (int)((wParam - IDM_SAVED_MIN) / MENU_SAVED_STEP);
             if (p + 1 < sesslist.nsessions) {
@@ -8131,7 +8703,7 @@ static void update_savedsess_menu(WinGuiSeat *wgs)
 {
     /* sesslist.sessions[0] ("Default Settings") is skipped by the
      * builder, which only ever lists sessions from index 1 onwards. */
-    build_savedsess_menu(wgs->savedsess_menu);
+    build_savedsess_menu(wgs->savedsess_menu, true);
 }
 
 /*

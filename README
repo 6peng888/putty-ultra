@@ -24,6 +24,7 @@ PuTTY source code patch README
 18. 支持自动读取 ~/.ssh 目录下的标准私钥文件，按以下顺序尝试：`~/.ssh/id_rsa`、`~/.ssh/id_ecdsa`、`~/.ssh/id_ed25519`、`~/.ssh/id_dsa`（兼容 OpenSSH 新/旧格式与 PuTTY PPK 格式），并优先于 Pageant（pageant.exe）中的密钥使用。
 19. puttygen 支持保存标准 ssh key文件。
 20. Windows 版的 -load 优先从会话文件读取；只有当对应的会话文件不存在时，才会回退读取注册表。（用于支持 WinSCP 等软件调用本程序）
+21. 标签栏+号按钮左右键菜单支持 `~/.ssh/config` 中的 host （目前只取其hostname、port、user）
 
 编译示例
 --------------------------------
