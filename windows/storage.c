@@ -1711,6 +1711,8 @@ void write_expanded_folders(strbuf *data)
  * ====================================================================== */
 
 #define GUI_PREFS_FILE    ".putty\\.preferences"
+#define QUICK_INPUTS      ".putty\\.quick-input"
+#define PREF_QUICK_INPUT_PREFIX "QuickInput="
 
 /*
  * The version of the preferences file that the values in memory were
@@ -1738,9 +1740,107 @@ static bool gui_prefs_file_stamp(FILETIME *stamp)
     return ok;
 }
 
+/* Read the raw preferences file, or return NULL if there isn't one. */
+static strbuf *read_prefs_raw(void)
+{
+    char *path = appdata_subpath(GUI_PREFS_FILE);
+    strbuf *sb = path ? read_whole_file(path) : NULL;
+
+    sfree(path);
+    return sb;
+}
+
+/* Convert an old quick-input file's contents to the encoded QuickInput
+ * value. It accepts either the newer single-line form or the original
+ * NUL-terminated name/text pairs. */
+static strbuf *legacy_quick_input_value(strbuf *legacy)
+{
+    const char *prefix = PREF_QUICK_INPUT_PREFIX;
+    size_t plen = strlen(prefix);
+    strbuf *out = strbuf_new();
+
+    if (legacy->len >= plen && !memcmp(legacy->s, prefix, plen)) {
+        const char *p = legacy->s + plen;
+        const char *end = legacy->s + legacy->len;
+
+        while (p < end && *p != '\r' && *p != '\n')
+            put_byte(out, *p++);
+        return out;
+    }
+
+    {
+        const char *p = legacy->s, *end = legacy->s + legacy->len;
+        char **names = NULL, **texts = NULL;
+        int count = 0;
+        char *encoded;
+
+        while (p < end) {
+            const char *z0 = memchr(p, '\0', (size_t)(end - p));
+            const char *z1;
+
+            if (!z0)
+                break;
+            z1 = memchr(z0 + 1, '\0', (size_t)(end - (z0 + 1)));
+            if (!z1)
+                break;
+
+            names = sresize(names, count + 1, char *);
+            texts = sresize(texts, count + 1, char *);
+            names[count] = dupstr(p);
+            texts[count] = dupstr(z0 + 1);
+            count++;
+            p = z1 + 1;
+        }
+
+        encoded = quick_input_list_encode(names, texts, count);
+        put_data(out, encoded, strlen(encoded));
+        sfree(encoded);
+        for (int i = 0; i < count; i++) {
+            sfree(names[i]);
+            sfree(texts[i]);
+        }
+        sfree(names);
+        sfree(texts);
+    }
+    return out;
+}
+
+/* Make sure the directory that holds ~/.putty/.preferences exists. */
+static void ensure_prefs_dir(void)
+{
+    char *dir = appdata_subpath(PUTTY_DIR_SUBDIR);
+
+    migrate_appdata_dir_if_needed();
+    if (dir) {
+        create_dir_tree(dir);
+        sfree(dir);
+    }
+}
+
+/* Set all application-wide preference defaults in `conf'. */
+static void gui_prefs_defaults(Conf *conf)
+{
+    /* Everything is on unless the file says otherwise. */
+    conf_set_bool(conf, CONF_pref_ctrl_digit_switch, true);
+    conf_set_bool(conf, CONF_pref_ctrl_shift_w_close, true);
+    conf_set_bool(conf, CONF_pref_batch_input_show, false);
+    conf_set_bool(conf, CONF_pref_batch_input_send_ctrl_enter, true);
+    conf_set_bool(conf, CONF_pref_quick_input_show, false);
+    conf_set_bool(conf, CONF_pref_file_transfer_show, false);
+    conf_set_bool(conf, CONF_pref_tunnel_show, false);
+    conf_set_bool(conf, CONF_pref_open_main_window, false);
+    conf_set_bool(conf, CONF_pref_warn_on_close, true);
+    conf_set_bool(conf, CONF_pref_alt_f4, true);
+    conf_set_bool(conf, CONF_pref_alt_space, false);
+    conf_set_bool(conf, CONF_pref_alt_only, false);
+    conf_set_bool(conf, CONF_pref_always_on_top, false);
+    conf_set_bool(conf, CONF_pref_fullscreen_on_alt_enter, false);
+    conf_set_int(conf, CONF_pref_close_on_exit, AUTO);
+    conf_set_str(conf, CONF_pref_quick_input, "");
+}
+
 /* Set one preference from a `name=value' line. */
-static void gui_prefs_set_line(struct gui_prefs *prefs,
-                               const char *line, size_t len)
+static void gui_prefs_set_line(Conf *conf, const char *line, size_t len)
 {
     const char *eq = memchr(line, '=', len);
     size_t namelen;
@@ -1756,109 +1856,157 @@ static void gui_prefs_set_line(struct gui_prefs *prefs,
         !memcmp(line, "close_on_exit", namelen)) {
         /* Stored as a digit: 0 = never, 1 = always, 2 = only on clean exit. */
         char c = ((size_t)(eq + 1 - line) < len ? eq[1] : '2');
-        prefs->close_on_exit = (c == '0' ? FORCE_OFF :
-                                c == '1' ? FORCE_ON : AUTO);
+        conf_set_int(conf, CONF_pref_close_on_exit,
+                     c == '0' ? FORCE_OFF : c == '1' ? FORCE_ON : AUTO);
         return;
     }
-    if (namelen == strlen("ctrl_digit_switch") &&
-        !memcmp(line, "ctrl_digit_switch", namelen))
-        prefs->ctrl_digit_switch = value;
+    if (namelen == strlen("QuickInput") &&
+        !memcmp(line, "QuickInput", namelen)) {
+        size_t vlen = len - (namelen + 1);
+        char *v = snewn(vlen + 1, char);
+
+        memcpy(v, eq + 1, vlen);
+        v[vlen] = '\0';
+        conf_set_str(conf, CONF_pref_quick_input, v);
+        sfree(v);
+    } else if (namelen == strlen("ctrl_digit_switch") &&
+               !memcmp(line, "ctrl_digit_switch", namelen))
+        conf_set_bool(conf, CONF_pref_ctrl_digit_switch, value);
     else if (namelen == strlen("ctrl_shift_w_close") &&
              !memcmp(line, "ctrl_shift_w_close", namelen))
-        prefs->ctrl_shift_w_close = value;
+        conf_set_bool(conf, CONF_pref_ctrl_shift_w_close, value);
     else if (namelen == strlen("batch_input_show") &&
              !memcmp(line, "batch_input_show", namelen))
-        prefs->batch_input_show = value;
+        conf_set_bool(conf, CONF_pref_batch_input_show, value);
     else if (namelen == strlen("batch_input_send_ctrl_enter") &&
              !memcmp(line, "batch_input_send_ctrl_enter", namelen))
-        prefs->batch_input_send_ctrl_enter = value;
+        conf_set_bool(conf, CONF_pref_batch_input_send_ctrl_enter, value);
     else if (namelen == strlen("quick_input_show") &&
              !memcmp(line, "quick_input_show", namelen))
-        prefs->quick_input_show = value;
+        conf_set_bool(conf, CONF_pref_quick_input_show, value);
     else if (namelen == strlen("file_transfer_show") &&
              !memcmp(line, "file_transfer_show", namelen))
-        prefs->file_transfer_show = value;
+        conf_set_bool(conf, CONF_pref_file_transfer_show, value);
     else if (namelen == strlen("tunnel_show") &&
              !memcmp(line, "tunnel_show", namelen))
-        prefs->tunnel_show = value;
+        conf_set_bool(conf, CONF_pref_tunnel_show, value);
     else if (namelen == strlen("open_main_window") &&
              !memcmp(line, "open_main_window", namelen))
-        prefs->open_main_window = value;
+        conf_set_bool(conf, CONF_pref_open_main_window, value);
     else if (namelen == strlen("warn_on_close") &&
              !memcmp(line, "warn_on_close", namelen))
-        prefs->warn_on_close = value;
+        conf_set_bool(conf, CONF_pref_warn_on_close, value);
     else if (namelen == strlen("alt_f4") &&
              !memcmp(line, "alt_f4", namelen))
-        prefs->alt_f4 = value;
+        conf_set_bool(conf, CONF_pref_alt_f4, value);
     else if (namelen == strlen("alt_space") &&
              !memcmp(line, "alt_space", namelen))
-        prefs->alt_space = value;
+        conf_set_bool(conf, CONF_pref_alt_space, value);
     else if (namelen == strlen("alt_only") &&
              !memcmp(line, "alt_only", namelen))
-        prefs->alt_only = value;
+        conf_set_bool(conf, CONF_pref_alt_only, value);
     else if (namelen == strlen("always_on_top") &&
              !memcmp(line, "always_on_top", namelen))
-        prefs->always_on_top = value;
+        conf_set_bool(conf, CONF_pref_always_on_top, value);
     else if (namelen == strlen("fullscreen_on_alt_enter") &&
              !memcmp(line, "fullscreen_on_alt_enter", namelen))
-        prefs->fullscreen_on_alt_enter = value;
+        conf_set_bool(conf, CONF_pref_fullscreen_on_alt_enter, value);
 }
 
-void gui_prefs_load(struct gui_prefs *prefs)
+void gui_prefs_load(Conf *conf)
 {
     strbuf *sb;
     const char *p, *end;
-    char *path = appdata_subpath(GUI_PREFS_FILE);
+    bool saw_quick_input = false;
 
-    /* Everything is on unless the file says otherwise. */
-    prefs->ctrl_digit_switch = true;
-    prefs->ctrl_shift_w_close = true;
-    prefs->batch_input_show = false;
-    prefs->batch_input_send_ctrl_enter = true;
-    prefs->quick_input_show = false;
-    prefs->file_transfer_show = false;
-    prefs->tunnel_show = false;
-    prefs->open_main_window = false;
-    prefs->warn_on_close = true;
-    prefs->alt_f4 = true;
-    prefs->alt_space = false;
-    prefs->alt_only = false;
-    prefs->always_on_top = false;
-    prefs->fullscreen_on_alt_enter = false;
-    prefs->close_on_exit = AUTO;
+    gui_prefs_defaults(conf);
 
-    sb = path ? read_whole_file(path) : NULL;
-    sfree(path);
-    if (!sb) {
-        gui_prefs_stamp_valid = false;
-        return;
-    }
+    sb = read_prefs_raw();
+    if (sb) {
+        p = sb->s;
+        end = sb->s + sb->len;
+        while (p < end) {
+            const char *nl = memchr(p, '\n', (size_t)(end - p));
+            const char *linestart = p;
+            size_t len;
 
-    p = sb->s;
-    end = sb->s + sb->len;
-    while (p < end) {
-        const char *nl = memchr(p, '\n', (size_t)(end - p));
-        const char *linestart = p;
-        size_t len;
+            if (nl) {
+                len = (size_t)(nl - linestart);
+                p = nl + 1;
+            } else {
+                len = (size_t)(end - linestart);
+                p = end;
+            }
 
-        if (nl) {
-            len = (size_t)(nl - linestart);
-            p = nl + 1;
-        } else {
-            len = (size_t)(end - linestart);
-            p = end;
+            /* Tolerate CRLF line endings. */
+            if (len > 0 && linestart[len - 1] == '\r')
+                len--;
+            if (len > 0) {
+                const char *prefix = PREF_QUICK_INPUT_PREFIX;
+                size_t plen = strlen(prefix);
+
+                if (len >= plen && !memcmp(linestart, prefix, plen))
+                    saw_quick_input = true;
+                gui_prefs_set_line(conf, linestart, len);
+            }
         }
-
-        /* Tolerate CRLF line endings. */
-        if (len > 0 && linestart[len - 1] == '\r')
-            len--;
-        if (len > 0)
-            gui_prefs_set_line(prefs, linestart, len);
+        strbuf_free(sb);
     }
 
-    strbuf_free(sb);
+    if (!saw_quick_input) {
+        /* No QuickInput line yet: pick up an old separate file and fold
+         * it into .preferences. */
+        char *path = appdata_subpath(QUICK_INPUTS);
+        strbuf *legacy = path ? read_whole_file(path) : NULL;
+
+        sfree(path);
+        if (legacy) {
+            strbuf *value = legacy_quick_input_value(legacy);
+
+            strbuf_free(legacy);
+            conf_set_str(conf, CONF_pref_quick_input, value->s);
+            strbuf_free(value);
+            gui_prefs_save(conf);
+            return;
+        }
+    }
 
     gui_prefs_stamp_valid = gui_prefs_file_stamp(&gui_prefs_stamp);
+}
+
+/*
+ * True if every application-wide preference, including the shared quick
+ * input items, is the same in both Conf objects.
+ */
+bool gui_prefs_conf_equal(Conf *a, Conf *b)
+{
+    static const int bool_keys[] = {
+        CONF_pref_ctrl_digit_switch,
+        CONF_pref_ctrl_shift_w_close,
+        CONF_pref_batch_input_show,
+        CONF_pref_batch_input_send_ctrl_enter,
+        CONF_pref_quick_input_show,
+        CONF_pref_file_transfer_show,
+        CONF_pref_tunnel_show,
+        CONF_pref_open_main_window,
+        CONF_pref_warn_on_close,
+        CONF_pref_alt_f4,
+        CONF_pref_alt_space,
+        CONF_pref_alt_only,
+        CONF_pref_always_on_top,
+        CONF_pref_fullscreen_on_alt_enter,
+    };
+
+    for (size_t i = 0; i < lenof(bool_keys); i++)
+        if (conf_get_bool(a, bool_keys[i]) != conf_get_bool(b, bool_keys[i]))
+            return false;
+    if (conf_get_int(a, CONF_pref_close_on_exit) !=
+        conf_get_int(b, CONF_pref_close_on_exit))
+        return false;
+    if (strcmp(conf_get_str(a, CONF_pref_quick_input),
+               conf_get_str(b, CONF_pref_quick_input)))
+        return false;
+    return true;
 }
 
 /*
@@ -1867,7 +2015,7 @@ void gui_prefs_load(struct gui_prefs *prefs)
  * This is what makes a change made in one window (or one copy of the
  * program) take effect in the others without waiting for a restart.
  */
-bool gui_prefs_reload_if_changed(struct gui_prefs *prefs)
+bool gui_prefs_reload_if_changed(Conf *conf)
 {
     FILETIME stamp;
 
@@ -1878,14 +2026,16 @@ bool gui_prefs_reload_if_changed(struct gui_prefs *prefs)
         stamp.dwHighDateTime == gui_prefs_stamp.dwHighDateTime)
         return false;
 
-    gui_prefs_load(prefs);
+    gui_prefs_load(conf);
     return true;
 }
 
-void gui_prefs_save(const struct gui_prefs *prefs)
+bool gui_prefs_save(Conf *conf)
 {
     strbuf *sb;
-    char *dir = appdata_subpath(PUTTY_DIR_SUBDIR);
+    strbuf *old;
+    char *path, *oldpath;
+    bool wrote = false;
 
     /*
      * The file lives in the same directory as the saved sessions, which
@@ -1893,73 +2043,77 @@ void gui_prefs_save(const struct gui_prefs *prefs)
      * migration first, so that creating the directory here can't stop
      * the old %APPDATA%\PuTTY tree from being moved across.
      */
-    migrate_appdata_dir_if_needed();
-    if (dir) {
-        create_dir_tree(dir);
-        sfree(dir);
-    }
+    ensure_prefs_dir();
 
     sb = strbuf_new();
-    put_fmt(sb, "ctrl_digit_switch=%d\r\n", prefs->ctrl_digit_switch ? 1 : 0);
-    put_fmt(sb, "ctrl_shift_w_close=%d\r\n", prefs->ctrl_shift_w_close ? 1 : 0);
-    put_fmt(sb, "batch_input_show=%d\r\n", prefs->batch_input_show ? 1 : 0);
+    put_fmt(sb, "ctrl_digit_switch=%d\r\n",
+            conf_get_bool(conf, CONF_pref_ctrl_digit_switch) ? 1 : 0);
+    put_fmt(sb, "ctrl_shift_w_close=%d\r\n",
+            conf_get_bool(conf, CONF_pref_ctrl_shift_w_close) ? 1 : 0);
+    put_fmt(sb, "batch_input_show=%d\r\n",
+            conf_get_bool(conf, CONF_pref_batch_input_show) ? 1 : 0);
     put_fmt(sb, "batch_input_send_ctrl_enter=%d\r\n",
-            prefs->batch_input_send_ctrl_enter ? 1 : 0);
-    put_fmt(sb, "quick_input_show=%d\r\n", prefs->quick_input_show ? 1 : 0);
+            conf_get_bool(conf, CONF_pref_batch_input_send_ctrl_enter) ? 1 : 0);
+    put_fmt(sb, "quick_input_show=%d\r\n",
+            conf_get_bool(conf, CONF_pref_quick_input_show) ? 1 : 0);
     put_fmt(sb, "file_transfer_show=%d\r\n",
-            prefs->file_transfer_show ? 1 : 0);
+            conf_get_bool(conf, CONF_pref_file_transfer_show) ? 1 : 0);
     put_fmt(sb, "tunnel_show=%d\r\n",
-            prefs->tunnel_show ? 1 : 0);
+            conf_get_bool(conf, CONF_pref_tunnel_show) ? 1 : 0);
     put_fmt(sb, "open_main_window=%d\r\n",
-            prefs->open_main_window ? 1 : 0);
-    put_fmt(sb, "warn_on_close=%d\r\n", prefs->warn_on_close ? 1 : 0);
-    put_fmt(sb, "alt_f4=%d\r\n", prefs->alt_f4 ? 1 : 0);
-    put_fmt(sb, "alt_space=%d\r\n", prefs->alt_space ? 1 : 0);
-    put_fmt(sb, "alt_only=%d\r\n", prefs->alt_only ? 1 : 0);
-    put_fmt(sb, "always_on_top=%d\r\n", prefs->always_on_top ? 1 : 0);
+            conf_get_bool(conf, CONF_pref_open_main_window) ? 1 : 0);
+    put_fmt(sb, "warn_on_close=%d\r\n",
+            conf_get_bool(conf, CONF_pref_warn_on_close) ? 1 : 0);
+    put_fmt(sb, "alt_f4=%d\r\n",
+            conf_get_bool(conf, CONF_pref_alt_f4) ? 1 : 0);
+    put_fmt(sb, "alt_space=%d\r\n",
+            conf_get_bool(conf, CONF_pref_alt_space) ? 1 : 0);
+    put_fmt(sb, "alt_only=%d\r\n",
+            conf_get_bool(conf, CONF_pref_alt_only) ? 1 : 0);
+    put_fmt(sb, "always_on_top=%d\r\n",
+            conf_get_bool(conf, CONF_pref_always_on_top) ? 1 : 0);
     put_fmt(sb, "fullscreen_on_alt_enter=%d\r\n",
-            prefs->fullscreen_on_alt_enter ? 1 : 0);
-    put_fmt(sb, "close_on_exit=%d\r\n",
-            prefs->close_on_exit == FORCE_OFF ? 0 :
-            prefs->close_on_exit == FORCE_ON ? 1 : 2);
+            conf_get_bool(conf, CONF_pref_fullscreen_on_alt_enter) ? 1 : 0);
     {
-        char *path = appdata_subpath(GUI_PREFS_FILE);
-        if (path) {
-            write_whole_file(path, sb->s, sb->len);
-            sfree(path);
+        int close_on_exit = conf_get_int(conf, CONF_pref_close_on_exit);
+        put_fmt(sb, "close_on_exit=%d\r\n",
+                close_on_exit == FORCE_OFF ? 0 :
+                close_on_exit == FORCE_ON ? 1 : 2);
+    }
+    put_fmt(sb, "%s%s\r\n", PREF_QUICK_INPUT_PREFIX,
+            conf_get_str(conf, CONF_pref_quick_input));
+
+    /* Avoid touching the file (and alarming other windows) when nothing
+     * has actually changed. */
+    old = read_prefs_raw();
+    if (old) {
+        bool same = old->len == sb->len && !memcmp(old->s, sb->s, sb->len);
+        strbuf_free(old);
+        if (same) {
+            strbuf_free(sb);
+            gui_prefs_stamp_valid = gui_prefs_file_stamp(&gui_prefs_stamp);
+            return false;
         }
+    }
+
+    path = appdata_subpath(GUI_PREFS_FILE);
+    if (path) {
+        wrote = write_whole_file(path, sb->s, sb->len);
+        sfree(path);
     }
     strbuf_free(sb);
 
-    gui_prefs_stamp_valid = gui_prefs_file_stamp(&gui_prefs_stamp);
-}
-
-/*
- * ======================================================================
- * The shared quick input items (the title bar's "Show Quick Input"
- * panel), used by windows not started from a saved session. The file is
- * a sequence of NUL-terminated strings, two per item: the item's name,
- * and the text it sends. It is written whole, so a change in one window
- * replaces the whole set.
- * ====================================================================== */
-
-#define QUICK_INPUTS      ".putty\\.quick-input"
-
-strbuf *read_quick_inputs(void)
-{
-    char *path = appdata_subpath(QUICK_INPUTS);
-    strbuf *sb = path ? read_whole_file(path) : NULL;
-    sfree(path);
-    return sb;
-}
-
-void write_quick_inputs(strbuf *data)
-{
-    char *path = appdata_subpath(QUICK_INPUTS);
-    if (path) {
-        write_whole_file(path, data->s, data->len);
-        sfree(path);
+    if (wrote) {
+        /* The separate legacy quick-input file has been folded in. */
+        oldpath = appdata_subpath(QUICK_INPUTS);
+        if (oldpath) {
+            DeleteFile(oldpath);
+            sfree(oldpath);
+        }
     }
+
+    gui_prefs_stamp_valid = gui_prefs_file_stamp(&gui_prefs_stamp);
+    return wrote;
 }
 
 /*

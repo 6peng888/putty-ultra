@@ -265,6 +265,23 @@ struct WinGuiSeatListNode wgslisthead = {
 #define PANE_NUM_H 16       /* strip above each session window, for its tab number */
 #define MAX_TABS 64
 static HWND tab_frame_hwnd = NULL;
+
+/*
+ * The single Conf holding all application-wide preferences, including
+ * the shared quick input items, associated with this main window. It is
+ * the same object returned by gui_prefs_conf(); keeping the pointer here
+ * lets the main window compare a field (such as CONF_pref_quick_input)
+ * against what it last displayed and refresh only when that field has
+ * actually changed.
+ */
+static Conf *g_main_prefs = NULL;
+static Conf *main_prefs(void)
+{
+    if (!g_main_prefs)
+        g_main_prefs = gui_prefs_conf();
+    return g_main_prefs;
+}
+static bool g_applied_always_on_top = false;
 static WinGuiSeat **tab_list = NULL;
 static int tab_count = 0;
 static int tab_active = -1;
@@ -777,6 +794,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     /* Application-wide preferences, likewise before the first menu is
      * built and before any keystroke can be interpreted. */
     gui_prefs_init();
+    g_main_prefs = gui_prefs_conf();
 
     hinst = inst;
     hprev = prev;
@@ -1745,7 +1763,8 @@ static void batch_input_send(void)
 /* Should the Enter key as currently modified send the batch input? */
 static bool batch_send_chord(bool ctrl)
 {
-    return ctrl == gui_prefs_get()->batch_input_send_ctrl_enter;
+    return ctrl == conf_get_bool(main_prefs(),
+                                 CONF_pref_batch_input_send_ctrl_enter);
 }
 
 /*
@@ -1826,7 +1845,7 @@ static wchar_t *batch_caption_wide(void)
  */
 static void batch_panel_layout(int x0, int cw, int ch)
 {
-    bool show = gui_prefs_get()->batch_input_show;
+    bool show = conf_get_bool(main_prefs(), CONF_pref_batch_input_show);
     int i, pad, row_h, gap, edit_h, x, y, width, panel_top, panel_h;
     int chk_x[MAX_TABS], chk_y[MAX_TABS], chk_w[MAX_TABS];
     HDC hdc;
@@ -2036,6 +2055,7 @@ struct quick_input {
 struct quick_row {
     char *sessname;                /* session key, or NULL for the global row */
     Conf *conf;                    /* the session's config, or NULL */
+    char *source;                  /* global row: last loaded CONF_pref_quick_input */
     struct quick_input *items;
     int count;
     bool loaded;                   /* items read from storage yet? */
@@ -2062,6 +2082,7 @@ static void quick_row_init(struct quick_row *r)
 {
     r->sessname = NULL;
     r->conf = NULL;
+    r->source = NULL;
     r->combo_shown = false;
     r->shown = 0;
     r->btn_count = 0;
@@ -2081,6 +2102,8 @@ static void quick_row_init(struct quick_row *r)
 static void quick_inputs_load(struct quick_row *r)
 {
     const char *value;
+    char **names = NULL, **texts = NULL;
+    int count = 0;
 
     if (r->loaded)
         return;
@@ -2088,62 +2111,33 @@ static void quick_inputs_load(struct quick_row *r)
     r->dirty = true;
 
     if (r == &g_quick_global) {
-        strbuf *sb = read_quick_inputs();
-        const char *p, *end;
-
-        if (!sb)
+        /* The global items live in the preferences Conf as
+         * CONF_pref_quick_input, in the same encoded format as a
+         * session's CONF_quick_input. */
+        value = conf_get_str(main_prefs(), CONF_pref_quick_input);
+        sfree(r->source);
+        r->source = dupstr(value);
+    } else {
+        /* The session row reads its items out of the session's config. */
+        if (!r->conf)
             return;
-        p = sb->s;
-        end = sb->s + sb->len;
-        while (p < end && r->count < QUICK_MAX) {
-            const char *field[2] = { NULL, NULL };
-            int i;
-
-            for (i = 0; i < 2; i++) {
-                const char *z = memchr(p, '\0', (size_t)(end - p));
-
-                if (!z)
-                    break;
-                field[i] = p;
-                p = z + 1;
-            }
-            if (i < 2)
-                break;
-
-            r->items = sresize(r->items, r->count + 1,
-                               struct quick_input);
-            r->items[r->count].name = dupstr(field[0]);
-            r->items[r->count].text = dupstr(field[1]);
-            r->count++;
-        }
-        strbuf_free(sb);
-        return;
+        value = conf_get_str(r->conf, CONF_quick_input);
     }
 
-    /* The session row reads its items out of the session's config. */
-    if (!r->conf)
-        return;
-    value = conf_get_str(r->conf, CONF_quick_input);
-    {
-        char **names = NULL, **texts = NULL;
-        int count = 0;
-
-        quick_input_list_decode(value, &names, &texts, &count);
-        for (int i = 0; i < count && r->count < QUICK_MAX; i++) {
-            r->items = sresize(r->items, r->count + 1,
-                               struct quick_input);
-            r->items[r->count].name = names[i];
-            r->items[r->count].text = texts[i];
-            r->count++;
-        }
-        /* Free anything past the cap (or every entry if none were kept). */
-        for (int i = r->count; i < count; i++) {
-            sfree(names[i]);
-            sfree(texts[i]);
-        }
-        sfree(names);
-        sfree(texts);
+    quick_input_list_decode(value, &names, &texts, &count);
+    for (int i = 0; i < count && r->count < QUICK_MAX; i++) {
+        r->items = sresize(r->items, r->count + 1, struct quick_input);
+        r->items[r->count].name = names[i];
+        r->items[r->count].text = texts[i];
+        r->count++;
     }
+    /* Free anything past the cap (or every entry if none were kept). */
+    for (int i = r->count; i < count; i++) {
+        sfree(names[i]);
+        sfree(texts[i]);
+    }
+    sfree(names);
+    sfree(texts);
 }
 
 /* Write the items back into the session's config and save it. */
@@ -2152,13 +2146,24 @@ static void quick_inputs_save(struct quick_row *r)
     strbuf *sb;
 
     if (r == &g_quick_global) {
-        sb = strbuf_new();
+        /* Store in the preferences Conf, which keeps the shared items in
+         * the same encoded format as a session's CONF_quick_input. */
+        char **names = snewn(r->count, char *);
+        char **texts = snewn(r->count, char *);
+        char *value;
+
         for (int i = 0; i < r->count; i++) {
-            put_data(sb, r->items[i].name, strlen(r->items[i].name) + 1);
-            put_data(sb, r->items[i].text, strlen(r->items[i].text) + 1);
+            names[i] = r->items[i].name;
+            texts[i] = r->items[i].text;
         }
-        write_quick_inputs(sb);
-        strbuf_free(sb);
+        value = quick_input_list_encode(names, texts, r->count);
+        conf_set_str(main_prefs(), CONF_pref_quick_input, value);
+        sfree(r->source);
+        r->source = dupstr(value);
+        gui_prefs_save(main_prefs());
+        sfree(value);
+        sfree(names);
+        sfree(texts);
         return;
     }
 
@@ -2210,6 +2215,48 @@ static void quick_session_row_reload(void)
     g_quick_session.count = 0;
     g_quick_session.loaded = false;
     g_quick_session.dirty = true;
+    tab_relayout();
+}
+
+/* True if the shared quick input field in the preferences Conf differs
+ * from what the global row last loaded. */
+static bool quick_global_needs_reload(void)
+{
+    const char *cur;
+
+    if (!g_quick_inited || !g_quick_global.loaded)
+        return false;
+    cur = conf_get_str(main_prefs(), CONF_pref_quick_input);
+    return !g_quick_global.source ||
+        strcmp(g_quick_global.source, cur) != 0;
+}
+
+/* Drop the cached shared items so the next layout reloads them. */
+static void quick_global_clear(void)
+{
+    for (int i = 0; i < g_quick_global.count; i++) {
+        sfree(g_quick_global.items[i].name);
+        sfree(g_quick_global.items[i].text);
+    }
+    sfree(g_quick_global.items);
+    sfree(g_quick_global.source);
+    g_quick_global.items = NULL;
+    g_quick_global.source = NULL;
+    g_quick_global.count = 0;
+    g_quick_global.loaded = false;
+    g_quick_global.dirty = true;
+}
+
+/*
+ * The shared items were changed outside the bottom panel (by the
+ * Preferences dialogue's Quick Input page). Reload them only if the
+ * preferences Conf's quick input field actually changed.
+ */
+void win_quick_input_refresh(void)
+{
+    if (!quick_global_needs_reload())
+        return;
+    quick_global_clear();
     tab_relayout();
 }
 
@@ -2704,7 +2751,7 @@ static int quick_row_layout(struct quick_row *row, int x0, int cw, int bottom)
  */
 static void quick_panel_layout(int x0, int cw, int ch)
 {
-    bool show = gui_prefs_get()->quick_input_show;
+    bool show = conf_get_bool(main_prefs(), CONF_pref_quick_input_show);
     const char *active_sess;
     Conf *session_conf;
     int ses_h, glob_h;
@@ -2717,6 +2764,11 @@ static void quick_panel_layout(int x0, int cw, int ch)
         quick_row_init(&g_quick_session);
         g_quick_inited = true;
     }
+
+    /* Pick up any change to the shared items made in the preferences Conf
+     * (e.g. reloaded from disk or saved by the Preferences dialogue). */
+    if (quick_global_needs_reload())
+        quick_global_clear();
 
     /*
      * The session row follows the active tab: its items come out of that
@@ -5375,7 +5427,7 @@ static bool tab_switch_key(int vk)
     int idx;
 
     /* Can be switched off in the Preferences dialogue. */
-    if (!gui_prefs_get()->ctrl_digit_switch)
+    if (!conf_get_bool(main_prefs(), CONF_pref_ctrl_digit_switch))
         return false;
 
     if (vk < '1' || vk > '9')
@@ -5412,7 +5464,7 @@ static bool tab_switch_key(int vk)
 static bool tab_close_key(int vk, LPARAM lParam)
 {
     /* Can be switched off in the Preferences dialogue. */
-    if (!gui_prefs_get()->ctrl_shift_w_close)
+    if (!conf_get_bool(main_prefs(), CONF_pref_ctrl_shift_w_close))
         return false;
 
     if (vk != 'W')
@@ -5648,7 +5700,7 @@ static void close_tab(int idx, bool always_warn)
         return;
     WinGuiSeat *w = tab_list[idx];
     if (w->backend && !w->session_closed &&
-        (always_warn || gui_prefs_get()->warn_on_close)) {
+        (always_warn || conf_get_bool(main_prefs(), CONF_pref_warn_on_close))) {
         /*
          * Warn the same way the terminal window's own close box does,
          * including the backend's note about any downstream
@@ -7563,10 +7615,12 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
             /* The batch input panel item is a toggle: check it while
              * the panel is on show. The quick input panel is another. */
             CheckMenuItem((HMENU)wParam, IDM_BATCHINPUT, MF_BYCOMMAND |
-                          (gui_prefs_get()->batch_input_show ?
+                          (conf_get_bool(main_prefs(),
+                                         CONF_pref_batch_input_show) ?
                            MF_CHECKED : MF_UNCHECKED));
             CheckMenuItem((HMENU)wParam, IDM_QUICKINPUT, MF_BYCOMMAND |
-                          (gui_prefs_get()->quick_input_show ?
+                          (conf_get_bool(main_prefs(),
+                                         CONF_pref_quick_input_show) ?
                            MF_CHECKED : MF_UNCHECKED));
             /*
              * The file transfer partition is shared by every session;
@@ -7788,14 +7842,14 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         /* Toggle the batch input panel, from the title bar's menu. */
         if ((wParam & ~0xF) == IDM_BATCHINPUT) {
             gui_prefs_set_batch_input_show(
-                !gui_prefs_get()->batch_input_show);
+                !conf_get_bool(main_prefs(), CONF_pref_batch_input_show));
             batch_panel_refresh();
             return 0;
         }
         /* Toggle the quick input panel, which sits below it. */
         if ((wParam & ~0xF) == IDM_QUICKINPUT) {
             gui_prefs_set_quick_input_show(
-                !gui_prefs_get()->quick_input_show);
+                !conf_get_bool(main_prefs(), CONF_pref_quick_input_show));
             tab_relayout();
             return 0;
         }
@@ -7806,9 +7860,12 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
         }
         if ((wParam & ~0xF) == IDM_PREFERENCES) {
             HWND prevfocus = GetFocus();
+            /*
+             * modal_preferences_box() itself applies any change to the
+             * main window; when nothing was changed it must not relayout
+             * or repaint the main window at all.
+             */
             modal_preferences_box(tab_frame_hwnd);
-            /* The batch input panel may have been shown or hidden. */
-            batch_panel_refresh();
             /*
              * Closing a modal dialogue leaves the keyboard focus on the
              * frame, which ignores the tab shortcuts, so give it back to
@@ -7988,7 +8045,7 @@ static LRESULT CALLBACK FrameWndProc(HWND hwnd, UINT message,
       }
 
       case WM_CLOSE:
-        if (!gui_prefs_get()->warn_on_close ||
+        if (!conf_get_bool(main_prefs(), CONF_pref_warn_on_close) ||
             message_box_i18n(tab_frame_hwnd,
                              "Close all PuTTY sessions and exit?",
                              "PuTTY",
@@ -8169,9 +8226,24 @@ void win_gui_apply_preferences(void)
 {
     if (!tab_frame_hwnd || !IsWindow(tab_frame_hwnd))
         return;
-    SetWindowPos(tab_frame_hwnd,
-                 gui_prefs_get()->always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST,
-                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+    /* Only touch the window's z-order if that particular setting changed;
+     * otherwise simply closing the Preferences dialogue would repaint the
+     * whole main window. */
+    {
+        bool top = conf_get_bool(main_prefs(), CONF_pref_always_on_top);
+
+        if (top != g_applied_always_on_top) {
+            SetWindowPos(tab_frame_hwnd,
+                         top ? HWND_TOPMOST : HWND_NOTOPMOST,
+                         0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            g_applied_always_on_top = top;
+        }
+    }
+
+    /* Reload the shared quick input row only if its Conf field changed. */
+    win_quick_input_refresh();
 }
 
 static void frame_build_menu(void)
@@ -8260,9 +8332,10 @@ static void frame_build_menu(void)
 
     /* Restore the remembered visibility of the side panel. The tunnel
      * panel and the file transfer panel share the same partition. */
-    g_tunnel_visible = gui_prefs_get()->tunnel_show;
+    g_tunnel_visible = conf_get_bool(main_prefs(), CONF_pref_tunnel_show);
     sftpgui_panel_set_visible(!g_tunnel_visible &&
-                              gui_prefs_get()->file_transfer_show);
+                              conf_get_bool(main_prefs(),
+                                            CONF_pref_file_transfer_show));
 
     win_gui_apply_preferences();
 }
@@ -8858,7 +8931,7 @@ static void win_seat_connection_fatal(Seat *seat, const char *msg)
     sfree(title);
     sfree(label);
 
-    if (gui_prefs_get()->close_on_exit == FORCE_ON)
+    if (conf_get_int(main_prefs(), CONF_pref_close_on_exit) == FORCE_ON)
         DestroyWindow(wgs->term_hwnd);  /* close this tab, not the whole app */
     else {
         queue_toplevel_callback(close_session, wgs);
@@ -9859,7 +9932,7 @@ static void exit_callback(void *vctx)
 
     if (!wgs->session_closed &&
         (exitcode = backend_exitcode(wgs->backend)) >= 0) {
-        close_on_exit = gui_prefs_get()->close_on_exit;
+        close_on_exit = conf_get_int(main_prefs(), CONF_pref_close_on_exit);
         /* Abnormal exits will already have set session_closed and taken
          * appropriate action. */
         if (close_on_exit == FORCE_ON ||
@@ -10067,7 +10140,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                         additional ? "\n" : "",
                         additional ? additional : "");
         if (wgs->session_closed ||
-            !gui_prefs_get()->warn_on_close ||
+            !conf_get_bool(main_prefs(), CONF_pref_warn_on_close) ||
             message_box_i18n(hwnd, msg, title,
                              MB_ICONWARNING | MB_OKCANCEL | MB_DEFBUTTON1)
             == IDOK)
@@ -12469,16 +12542,17 @@ static int TranslateKey(WinGuiSeat *wgs, UINT message, WPARAM wParam,
             return 0;
         }
         if (left_alt && wParam == VK_F4 &&
-            gui_prefs_get()->alt_f4) {
+            conf_get_bool(main_prefs(), CONF_pref_alt_f4)) {
             return -1;
         }
         if (left_alt && wParam == VK_SPACE &&
-            gui_prefs_get()->alt_space) {
+            conf_get_bool(main_prefs(), CONF_pref_alt_space)) {
             SendMessage(wgs->term_hwnd, WM_SYSCOMMAND, SC_KEYMENU, 0);
             return -1;
         }
         if (left_alt && wParam == VK_RETURN &&
-            gui_prefs_get()->fullscreen_on_alt_enter &&
+            conf_get_bool(main_prefs(),
+                          CONF_pref_fullscreen_on_alt_enter) &&
             (conf_get_int(wgs->conf, CONF_resize_action) != RESIZE_DISABLED)) {
             if ((HIWORD(lParam) & (KF_UP | KF_REPEAT)) != KF_REPEAT)
                 flip_full_screen(wgs);
@@ -12841,7 +12915,7 @@ static int TranslateKey(WinGuiSeat *wgs, UINT message, WPARAM wParam,
      * we return -1, which means Windows will give the keystroke
      * its default handling (i.e. bring up the System menu).
      */
-    if (wParam == VK_MENU && !gui_prefs_get()->alt_only)
+    if (wParam == VK_MENU && !conf_get_bool(main_prefs(), CONF_pref_alt_only))
         return 0;
 
     return -1;
@@ -13737,7 +13811,7 @@ static void wintw_move(TermWin *tw, int x, int y)
 static void wintw_set_zorder(TermWin *tw, bool top)
 {
     WinGuiSeat *wgs = container_of(tw, WinGuiSeat, termwin);
-    if (gui_prefs_get()->always_on_top)
+    if (conf_get_bool(main_prefs(), CONF_pref_always_on_top))
         return;                        /* ignore */
     SetWindowPos(wgs->term_hwnd, top ? HWND_TOP : HWND_BOTTOM, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE);

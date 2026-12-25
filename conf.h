@@ -1352,3 +1352,89 @@ CONF_OPTION(sftp_bookmarks_r,
     DEFAULT_STR(""),
     SAVE_KEYWORD("SftpBookmarksR"),
 )
+
+/*
+ * Application-wide preferences. These are not part of saved session
+ * data; they are stored in ~/.putty/.preferences and held in a single
+ * Conf owned by the main window.
+ */
+CONF_OPTION(pref_ctrl_digit_switch,
+    VALUE_TYPE(BOOL),
+    DEFAULT_BOOL(true),
+    NOT_SAVED,
+)
+CONF_OPTION(pref_ctrl_shift_w_close,
+    VALUE_TYPE(BOOL),
+    DEFAULT_BOOL(true),
+    NOT_SAVED,
+)
+CONF_OPTION(pref_batch_input_show,
+    VALUE_TYPE(BOOL),
+    DEFAULT_BOOL(false),
+    NOT_SAVED,
+)
+CONF_OPTION(pref_batch_input_send_ctrl_enter,
+    VALUE_TYPE(BOOL),
+    DEFAULT_BOOL(true),
+    NOT_SAVED,
+)
+CONF_OPTION(pref_quick_input_show,
+    VALUE_TYPE(BOOL),
+    DEFAULT_BOOL(false),
+    NOT_SAVED,
+)
+CONF_OPTION(pref_file_transfer_show,
+    VALUE_TYPE(BOOL),
+    DEFAULT_BOOL(false),
+    NOT_SAVED,
+)
+CONF_OPTION(pref_tunnel_show,
+    VALUE_TYPE(BOOL),
+    DEFAULT_BOOL(false),
+    NOT_SAVED,
+)
+CONF_OPTION(pref_open_main_window,
+    VALUE_TYPE(BOOL),
+    DEFAULT_BOOL(false),
+    NOT_SAVED,
+)
+CONF_OPTION(pref_warn_on_close,
+    VALUE_TYPE(BOOL),
+    DEFAULT_BOOL(true),
+    NOT_SAVED,
+)
+CONF_OPTION(pref_alt_f4,
+    VALUE_TYPE(BOOL),
+    DEFAULT_BOOL(true),
+    NOT_SAVED,
+)
+CONF_OPTION(pref_alt_space,
+    VALUE_TYPE(BOOL),
+    DEFAULT_BOOL(false),
+    NOT_SAVED,
+)
+CONF_OPTION(pref_alt_only,
+    VALUE_TYPE(BOOL),
+    DEFAULT_BOOL(false),
+    NOT_SAVED,
+)
+CONF_OPTION(pref_always_on_top,
+    VALUE_TYPE(BOOL),
+    DEFAULT_BOOL(false),
+    NOT_SAVED,
+)
+CONF_OPTION(pref_fullscreen_on_alt_enter,
+    VALUE_TYPE(BOOL),
+    DEFAULT_BOOL(false),
+    NOT_SAVED,
+)
+CONF_OPTION(pref_close_on_exit,
+    VALUE_TYPE(INT),
+    DEFAULT_INT(AUTO),
+    NOT_SAVED,
+)
+CONF_OPTION(pref_quick_input,
+    VALUE_TYPE(STR),
+    DEFAULT_STR(""),
+    NOT_SAVED,
+)

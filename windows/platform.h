@@ -675,45 +675,40 @@ HWND event_log_window(void);
 
 /*
  * Application-wide preferences: settings that belong to PuTTY as a
- * whole rather than to any one saved session. They live in a file of
- * their own in %APPDATA%\PuTTY, alongside the session files, and are
- * loaded once at startup and written back whenever the Preferences
- * dialogue is accepted.
- *
- * The dialogue can be reached from the title bar's menu, and also from
- * the configuration box, which is the only way in when no session
- * window (and hence no title bar) is open yet.
+ * whole rather than to any one saved session. All of them, including
+ * the shared quick input items, live in one Conf object stored in
+ * ~/.putty/.preferences. The main window holds a pointer to this live
+ * Conf; the Preferences dialogue edits a copy and only replaces the
+ * live Conf (and refreshes the main window) when something changed.
  */
-struct gui_prefs {
-    bool ctrl_digit_switch;   /* Ctrl+1..Ctrl+9 select the tab with that number */
-    bool ctrl_shift_w_close;  /* Ctrl+Shift+W closes the active tab */
-    bool batch_input_show;    /* show the batch input panel at the bottom */
-    bool batch_input_send_ctrl_enter; /* Ctrl+Enter sends batch input, else Enter */
-    bool quick_input_show;    /* show the quick input panel below that one */
-    bool file_transfer_show;  /* show the left-hand file transfer panel */
-    bool tunnel_show;         /* show the tunnel management panel instead */
-    bool open_main_window;    /* show the main window instead of the config box */
-    bool warn_on_close;       /* warn before closing a window */
-    bool alt_f4;              /* Alt+F4 closes the window */
-    bool alt_space;           /* Alt+Space opens the system menu */
-    bool alt_only;            /* pressing Alt alone opens the system menu */
-    bool always_on_top;       /* keep the main window always on top */
-    bool fullscreen_on_alt_enter; /* Alt+Enter toggles full screen */
-    int close_on_exit;        /* FORCE_OFF / FORCE_ON / AUTO: close a window
-                               * when its session exits */
-};
-
-/* Read the stored preferences; called once, before the first menu. */
 void gui_prefs_init(void);
 
-/* The live preferences. Never NULL; a change takes effect at once. */
-const struct gui_prefs *gui_prefs_get(void);
+/* The live preferences Conf. Never NULL; reloads itself if the file has
+ * changed since it was last read or written. */
+Conf *gui_prefs_conf(void);
 
-/* Apply preference changes to the main window (e.g. always on top). */
+/* Read the stored preferences into `conf'; missing file => defaults. */
+void gui_prefs_load(Conf *conf);
+
+/* Write `conf' back if its serialised contents differ from the file.
+ * Returns true if the file was actually updated. */
+bool gui_prefs_save(Conf *conf);
+
+/* True if every preference (including shared quick input items) matches. */
+bool gui_prefs_conf_equal(Conf *a, Conf *b);
+
+/* Re-read the stored preferences if the file has changed since it was
+ * last read or written, replacing the values in `conf'. Returns true if
+ * anything was reloaded. */
+bool gui_prefs_reload_if_changed(Conf *conf);
+
+/* Apply preference changes to the main window (e.g. always on top, and
+ * reloading the shared quick input row if its items changed). */
 void win_gui_apply_preferences(void);
 
-/* Show the Preferences dialogue, modal to `hwnd'. */
-void modal_preferences_box(HWND hwnd);
+/* Show the Preferences dialogue, modal to `hwnd'. Returns true if any
+ * setting was changed and saved. */
+bool modal_preferences_box(HWND hwnd);
 
 /*
  * The configuration box's Quick Input page keeps each session's items in
@@ -721,6 +716,11 @@ void modal_preferences_box(HWND hwnd);
  * so the panel's session row reloads.
  */
 void win_quick_input_refresh(void);
+
+/* Build the Quick Input management page in `b'. `shared' selects the
+ * global items (CONF_pref_quick_input in the preferences Conf) instead
+ * of a session's own ones (CONF_quick_input). */
+void *quick_input_page_setup(struct controlbox *b, bool shared);
 
 /*
  * Toggle whether the batch input panel is shown (the title bar menu's
@@ -744,17 +744,6 @@ void gui_prefs_set_file_transfer_show(bool show);
  * Toggle whether the main-window tunnel management panel is shown.
  */
 void gui_prefs_set_tunnel_show(bool show);
-
-void gui_prefs_load(struct gui_prefs *prefs);   /* missing file => defaults */
-void gui_prefs_save(const struct gui_prefs *prefs);
-
-/*
- * Re-read the stored preferences if the file has changed since it was
- * last read or written, so that a change made in another window or by
- * another copy of the program is picked up. Returns true if the values
- * in `prefs' were replaced.
- */
-bool gui_prefs_reload_if_changed(struct gui_prefs *prefs);
 
 /*
  * Exports from utils.

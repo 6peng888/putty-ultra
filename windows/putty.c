@@ -147,7 +147,7 @@ void gui_term_process_cmdline(Conf *conf, char *cmdline)
          * (explicitly) specified a launchable configuration.
          */
         if (!(special_launchable_argument || cmdline_host_ok(conf))) {
-            if (gui_prefs_get()->open_main_window) {
+            if (conf_get_bool(gui_prefs_conf(), CONF_pref_open_main_window)) {
                 /* Remember this for WinMain, which opens the main
                  * window without starting a session. */
                 gui_start_main_window_only = true;

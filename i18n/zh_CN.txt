@@ -65,6 +65,7 @@ Session quick input:=会话快捷输入：
 Shared quick input:=共享快捷输入：
 Quick Input=快捷输入
 Quick input items shown in this session's panel=本会话面板中显示的快捷输入项
+Quick input items shown in every session's panel=所有会话面板中显示的快捷输入项
 Items:=输入项：
 Items (drag to reorder):=输入项（拖动可排序）：
 Edit...=编辑...

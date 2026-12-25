@@ -1109,26 +1109,25 @@ void showabout(HWND hwnd)
  * the stored settings alone.
  * ====================================================================== */
 
-static struct gui_prefs prefs;
-static bool prefs_loaded = false;
+static Conf *prefs_conf = NULL;
+static DWORD prefs_last_check = 0;
 
 void gui_prefs_init(void)
 {
-    if (!prefs_loaded) {
-        gui_prefs_load(&prefs);
-        prefs_loaded = true;
+    if (!prefs_conf) {
+        prefs_conf = conf_new();
+        gui_prefs_load(prefs_conf);
     }
 }
 
-const struct gui_prefs *gui_prefs_get(void)
+Conf *gui_prefs_conf(void)
 {
-    static DWORD last_check = 0;
     DWORD now;
 
-    if (!prefs_loaded) {
+    if (!prefs_conf) {
         /* Be robust against a caller arriving before gui_prefs_init. */
         gui_prefs_init();
-        return &prefs;
+        return prefs_conf;
     }
 
     /*
@@ -1140,12 +1139,12 @@ const struct gui_prefs *gui_prefs_get(void)
      * second; a change still takes effect within a quarter second.
      */
     now = GetTickCount();
-    if (now - last_check >= 250) {
-        last_check = now;
-        gui_prefs_reload_if_changed(&prefs);
+    if (now - prefs_last_check >= 250) {
+        prefs_last_check = now;
+        gui_prefs_reload_if_changed(prefs_conf);
     }
 
-    return &prefs;
+    return prefs_conf;
 }
 
 /*
@@ -1154,104 +1153,18 @@ const struct gui_prefs *gui_prefs_get(void)
  * left-hand category tree and right-hand panel layout, and global
  * options can be grouped under the same paths as their session-level
  * counterparts (e.g. "Window/Behaviour").
+ *
+ * The dialogue edits a copy of the live preferences Conf. Closing it
+ * without changing anything leaves both the file and the main window
+ * untouched.
  */
-
-struct prefs_dialog_ctx {
-    struct gui_prefs edited;
-    bool saved;
-};
-
-enum {
-    PREF_KEY_CTRL_DIGIT_SWITCH,
-    PREF_KEY_CTRL_SHIFT_W_CLOSE,
-    PREF_KEY_BATCH_INPUT_SEND_CTRL_ENTER,
-    PREF_KEY_OPEN_MAIN_WINDOW,
-    PREF_KEY_WARN_ON_CLOSE,
-    PREF_KEY_ALT_F4,
-    PREF_KEY_ALT_SPACE,
-    PREF_KEY_ALT_ONLY,
-    PREF_KEY_ALWAYS_ON_TOP,
-    PREF_KEY_FULLSCREEN_ON_ALT_ENTER,
-    PREF_KEY_CLOSE_ON_EXIT,
-};
-
-static bool *prefs_bool_field(struct gui_prefs *p, int key)
-{
-    switch (key) {
-      case PREF_KEY_CTRL_DIGIT_SWITCH:
-        return &p->ctrl_digit_switch;
-      case PREF_KEY_CTRL_SHIFT_W_CLOSE:
-        return &p->ctrl_shift_w_close;
-      case PREF_KEY_BATCH_INPUT_SEND_CTRL_ENTER:
-        return &p->batch_input_send_ctrl_enter;
-      case PREF_KEY_OPEN_MAIN_WINDOW:
-        return &p->open_main_window;
-      case PREF_KEY_WARN_ON_CLOSE:
-        return &p->warn_on_close;
-      case PREF_KEY_ALT_F4:
-        return &p->alt_f4;
-      case PREF_KEY_ALT_SPACE:
-        return &p->alt_space;
-      case PREF_KEY_ALT_ONLY:
-        return &p->alt_only;
-      case PREF_KEY_ALWAYS_ON_TOP:
-        return &p->always_on_top;
-      case PREF_KEY_FULLSCREEN_ON_ALT_ENTER:
-        return &p->fullscreen_on_alt_enter;
-      default:
-        return NULL;
-    }
-}
-
-static void prefs_checkbox_handler(dlgcontrol *ctrl, dlgparam *dlg,
-                                   void *data, int event)
-{
-    struct prefs_dialog_ctx *ctx = (struct prefs_dialog_ctx *)data;
-    bool *field = prefs_bool_field(&ctx->edited, ctrl->context.i);
-
-    if (!field)
-        return;
-    if (event == EVENT_REFRESH)
-        dlg_checkbox_set(ctrl, dlg, *field);
-    else if (event == EVENT_VALCHANGE)
-        *field = dlg_checkbox_get(ctrl, dlg);
-}
-
-/*
- * "Close window on exit", a three-way application-wide preference.
- * The radio buttons carry FORCE_ON / FORCE_OFF / AUTO in their
- * button data, matching the values the exit logic compares against.
- */
-static void prefs_close_on_exit_handler(dlgcontrol *ctrl, dlgparam *dlg,
-                                        void *data, int event)
-{
-    struct prefs_dialog_ctx *ctx = (struct prefs_dialog_ctx *)data;
-    int idx;
-
-    if (event == EVENT_REFRESH) {
-        idx = (ctx->edited.close_on_exit == FORCE_ON ? 0 :
-               ctx->edited.close_on_exit == FORCE_OFF ? 1 : 2);
-        dlg_radiobutton_set(ctrl, dlg, idx);
-    } else if (event == EVENT_VALCHANGE) {
-        idx = dlg_radiobutton_get(ctrl, dlg);
-        ctx->edited.close_on_exit =
-            (idx == 0 ? FORCE_ON : idx == 1 ? FORCE_OFF : AUTO);
-    }
-}
 
 static void prefs_action_handler(dlgcontrol *ctrl, dlgparam *dlg,
                                  void *data, int event)
 {
-    struct prefs_dialog_ctx *ctx = (struct prefs_dialog_ctx *)data;
-
     if (event != EVENT_ACTION)
         return;
-    if (ctrl->button.iscancel) {
-        dlg_end(dlg, 0);
-    } else {
-        ctx->saved = true;
-        dlg_end(dlg, 1);
-    }
+    dlg_end(dlg, ctrl->button.iscancel ? 0 : 1);
 }
 
 static void setup_prefs_box(struct controlbox *b)
@@ -1277,11 +1190,12 @@ static void setup_prefs_box(struct controlbox *b)
     ctrl_checkbox(s,
                   "Open the main window by default instead of the "
                   "configuration box", NO_SHORTCUT, HELPCTX(no_help),
-                  prefs_checkbox_handler, I(PREF_KEY_OPEN_MAIN_WINDOW));
+                  conf_checkbox_handler, I(CONF_pref_open_main_window));
 
     ctrl_radiobuttons(s, "Close tab on exit:", 'x', 3,
                       HELPCTX(no_help),
-                      prefs_close_on_exit_handler, P(NULL),
+                      conf_radiobutton_handler,
+                      I(CONF_pref_close_on_exit),
                       "Always", I(FORCE_ON),
                       "Never", I(FORCE_OFF),
                       "Only on clean exit", I(AUTO));
@@ -1294,17 +1208,17 @@ static void setup_prefs_box(struct controlbox *b)
     ctrl_checkbox(s,
                   "Ctrl+1 .. Ctrl+9 switch to the tab with that number",
                   NO_SHORTCUT, HELPCTX(no_help),
-                  prefs_checkbox_handler, I(PREF_KEY_CTRL_DIGIT_SWITCH));
+                  conf_checkbox_handler, I(CONF_pref_ctrl_digit_switch));
     ctrl_checkbox(s, "Ctrl+Shift+W closes the active tab", NO_SHORTCUT,
-                  HELPCTX(no_help), prefs_checkbox_handler,
-                  I(PREF_KEY_CTRL_SHIFT_W_CLOSE));
+                  HELPCTX(no_help), conf_checkbox_handler,
+                  I(CONF_pref_ctrl_shift_w_close));
 
     s = ctrl_getset(b, "Window", "batch", "Batch input");
     ctrl_checkbox(s,
                   "Send batch input with Ctrl+Enter (otherwise with Enter)",
                   NO_SHORTCUT, HELPCTX(no_help),
-                  prefs_checkbox_handler,
-                  I(PREF_KEY_BATCH_INPUT_SEND_CTRL_ENTER));
+                  conf_checkbox_handler,
+                  I(CONF_pref_batch_input_send_ctrl_enter));
 
     str = dupprintf(i18n_or("Configure the behaviour of %s's window"),
                     appname);
@@ -1313,39 +1227,38 @@ static void setup_prefs_box(struct controlbox *b)
 
     s = ctrl_getset(b, "Window/Behaviour", "main", NULL);
     ctrl_checkbox(s, "Warn before closing window", NO_SHORTCUT,
-                  HELPCTX(no_help), prefs_checkbox_handler,
-                  I(PREF_KEY_WARN_ON_CLOSE));
+                  HELPCTX(no_help), conf_checkbox_handler,
+                  I(CONF_pref_warn_on_close));
     ctrl_checkbox(s, "Window closes on ALT-F4", NO_SHORTCUT,
-                  HELPCTX(no_help), prefs_checkbox_handler,
-                  I(PREF_KEY_ALT_F4));
+                  HELPCTX(no_help), conf_checkbox_handler,
+                  I(CONF_pref_alt_f4));
     ctrl_checkbox(s, "System menu appears on ALT-Space", NO_SHORTCUT,
-                  HELPCTX(no_help), prefs_checkbox_handler,
-                  I(PREF_KEY_ALT_SPACE));
+                  HELPCTX(no_help), conf_checkbox_handler,
+                  I(CONF_pref_alt_space));
     ctrl_checkbox(s, "System menu appears on ALT alone", NO_SHORTCUT,
-                  HELPCTX(no_help), prefs_checkbox_handler,
-                  I(PREF_KEY_ALT_ONLY));
+                  HELPCTX(no_help), conf_checkbox_handler,
+                  I(CONF_pref_alt_only));
     ctrl_checkbox(s, "Ensure window is always on top", NO_SHORTCUT,
-                  HELPCTX(no_help), prefs_checkbox_handler,
-                  I(PREF_KEY_ALWAYS_ON_TOP));
+                  HELPCTX(no_help), conf_checkbox_handler,
+                  I(CONF_pref_always_on_top));
     ctrl_checkbox(s, "Full screen on Alt-Enter", NO_SHORTCUT,
-                  HELPCTX(no_help), prefs_checkbox_handler,
-                  I(PREF_KEY_FULLSCREEN_ON_ALT_ENTER));
+                  HELPCTX(no_help), conf_checkbox_handler,
+                  I(CONF_pref_fullscreen_on_alt_enter));
 }
 
-void modal_preferences_box(HWND hwnd)
+bool modal_preferences_box(HWND hwnd)
 {
-    struct prefs_dialog_ctx ctx;
+    Conf *live = gui_prefs_conf();
+    Conf *edited = conf_copy(live);
     PortableDialogStuff *pds;
     int ret;
-
-    gui_prefs_init();
-    ctx.edited = prefs;
-    ctx.saved = false;
+    bool changed = false;
 
     pds = pds_new(3);
     setup_prefs_box(pds->ctrlbox);
+    quick_input_page_setup(pds->ctrlbox, true);
     pds->dp->wintitle = dupstr("PuTTY Preferences");
-    pds->dp->data = &ctx;
+    pds->dp->data = edited;
     pds->dp->shortcuts['g'] = true;     /* the treeview: `Cate&gory' */
 
     EnableWindow(hwnd, 0);
@@ -1355,49 +1268,58 @@ void modal_preferences_box(HWND hwnd)
     ShinyModalPumpEnd();
     EnableWindow(hwnd, 1);
     SetActiveWindow(hwnd);
-    pds_free(pds);
 
-    if (ret && ctx.saved) {
-        prefs = ctx.edited;
-        gui_prefs_save(&prefs);
-        win_gui_apply_preferences();
+    if (ret && !gui_prefs_conf_equal(live, edited)) {
+        conf_copy_into(live, edited);
+        gui_prefs_save(live);
+        changed = true;
     }
+    pds_free(pds);
+    conf_free(edited);
+
+    if (changed)
+        win_gui_apply_preferences();
+    return changed;
 }
 
 void gui_prefs_set_batch_input_show(bool show)
 {
-    gui_prefs_init();
-    if (prefs.batch_input_show == show)
+    Conf *prefs = gui_prefs_conf();
+
+    if (conf_get_bool(prefs, CONF_pref_batch_input_show) == show)
         return;
-    prefs.batch_input_show = show;
-    gui_prefs_save(&prefs);
+    conf_set_bool(prefs, CONF_pref_batch_input_show, show);
+    gui_prefs_save(prefs);
 }
 
 void gui_prefs_set_quick_input_show(bool show)
 {
-    gui_prefs_init();
-    if (prefs.quick_input_show == show)
+    Conf *prefs = gui_prefs_conf();
+
+    if (conf_get_bool(prefs, CONF_pref_quick_input_show) == show)
         return;
-    prefs.quick_input_show = show;
-    gui_prefs_save(&prefs);
+    conf_set_bool(prefs, CONF_pref_quick_input_show, show);
+    gui_prefs_save(prefs);
 }
 
 void gui_prefs_set_file_transfer_show(bool show)
 {
-    gui_prefs_init();
-    if (prefs.file_transfer_show == show)
+    Conf *prefs = gui_prefs_conf();
+
+    if (conf_get_bool(prefs, CONF_pref_file_transfer_show) == show)
         return;
-    prefs.file_transfer_show = show;
-    gui_prefs_save(&prefs);
+    conf_set_bool(prefs, CONF_pref_file_transfer_show, show);
+    gui_prefs_save(prefs);
 }
 
 void gui_prefs_set_tunnel_show(bool show)
 {
-    gui_prefs_init();
-    if (prefs.tunnel_show == show)
+    Conf *prefs = gui_prefs_conf();
+
+    if (conf_get_bool(prefs, CONF_pref_tunnel_show) == show)
         return;
-    prefs.tunnel_show = show;
-    gui_prefs_save(&prefs);
+    conf_set_bool(prefs, CONF_pref_tunnel_show, show);
+    gui_prefs_save(prefs);
 }
 
 struct hostkey_dialog_ctx {

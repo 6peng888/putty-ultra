@@ -32,12 +32,14 @@ static void preferences_handler(dlgcontrol *ctrl, dlgparam *dlg,
 }
 
 /*
- * The Quick Input page. The items are the ones the bottom panel shows for
- * this profile; they live in CONF_quick_input as one encoded string, so
- * they are loaded and saved with the rest of the profile's settings.
+ * The Quick Input page. It manages the items shown in the bottom panel:
+ * in the configuration box they are this profile's items, kept in
+ * CONF_quick_input; in the Preferences box they are the shared items,
+ * kept in CONF_pref_quick_input in the preferences Conf.
  */
 struct quickpanel_data {
     Conf *conf;                        /* the configuration being edited */
+    bool shared;                       /* true for the global/shared items */
     dlgcontrol *listbox;
     dlgcontrol *namebox;
     dlgcontrol *textbox;
@@ -70,13 +72,15 @@ static void quickpanel_freefn(void *vdata)
     quickpanel_clear_items(qp);
 }
 
-/* Read the encoded items out of the Conf into the in-memory list. */
+/* Read the stored items into the in-memory list. */
 static void quickpanel_reload(struct quickpanel_data *qp)
 {
     quickpanel_clear_items(qp);
     qp->selected = -1;
-    quick_input_list_decode(conf_get_str(qp->conf, CONF_quick_input),
-                            &qp->names, &qp->texts, &qp->count);
+    quick_input_list_decode(
+        conf_get_str(qp->conf, qp->shared ?
+                     CONF_pref_quick_input : CONF_quick_input),
+        &qp->names, &qp->texts, &qp->count);
 }
 
 /* Write the in-memory list back into the Conf, encoded as one string. */
@@ -84,7 +88,8 @@ static void quickpanel_store(struct quickpanel_data *qp)
 {
     char *value = quick_input_list_encode(qp->names, qp->texts, qp->count);
 
-    conf_set_str(qp->conf, CONF_quick_input, value);
+    conf_set_str(qp->conf, qp->shared ?
+                 CONF_pref_quick_input : CONF_quick_input, value);
     sfree(value);
 }
 
@@ -275,6 +280,84 @@ static void quick_delete_handler(dlgcontrol *ctrl, dlgparam *dlg,
             qp->selected = -1;
         }
     }
+}
+
+/*
+ * Build the Quick Input management page in `b'. When `shared' is false the
+ * page edits the items for the session/profile being configured; when
+ * true it edits the shared items stored in the preferences file.
+ */
+void *quick_input_page_setup(struct controlbox *b, bool shared)
+{
+    struct quickpanel_data *qp = (struct quickpanel_data *)
+        ctrl_alloc_with_free(b, sizeof(struct quickpanel_data),
+                             quickpanel_freefn);
+    struct controlset *s;
+    dlgcontrol *c;
+
+    qp->listbox = NULL;
+    qp->namebox = NULL;
+    qp->textbox = NULL;
+    qp->newbutton = NULL;
+    qp->savebutton = NULL;
+    qp->delbutton = NULL;
+    qp->names = NULL;
+    qp->texts = NULL;
+    qp->count = 0;
+    qp->selected = -1;
+    qp->conf = NULL;
+    qp->shared = shared;
+
+    ctrl_settitle(b, "Quick Input",
+                  shared ? "Quick input items shown in every session's panel" :
+                  "Quick input items shown in this session's panel");
+    s = ctrl_getset(b, "Quick Input", "items", NULL);
+
+    /*
+     * The item list across the full width, then the name field, then
+     * the text to send, each below its own caption so the fields all
+     * line up at the same left edge, and the buttons along the bottom.
+     * The list is a drag list, so its rows can be reordered by
+     * dragging; it is tall both to fill the page height and to scroll
+     * once there are more items than fit.
+     */
+    c = ctrl_draglist(s, "Items (drag to reorder):", NO_SHORTCUT,
+                      HELPCTX(no_help), quickpanel_handler, P(qp));
+    c->column = 0;
+    c->listbox.height = 10;
+    c->listbox.nobuttons = true;   /* reordered by dragging */
+    qp->listbox = c;
+
+    ctrl_text(s, "Name:", HELPCTX(no_help));
+    c = ctrl_editbox(s, NULL, NO_SHORTCUT, 100, HELPCTX(no_help),
+                     quickpanel_handler, P(qp), P(NULL));
+    qp->namebox = c;
+
+    ctrl_text(s, "Text:", HELPCTX(no_help));
+    c = ctrl_editbox_multiline(s, NULL, 10, HELPCTX(no_help),
+                               quickpanel_handler, P(qp), P(NULL));
+    qp->textbox = c;
+
+    ctrl_columns(s, 3, 33, 34, 33);
+
+    c = ctrl_pushbutton(s, "New", NO_SHORTCUT, HELPCTX(no_help),
+                        quickpanel_handler, P(qp));
+    c->column = 0;
+    qp->newbutton = c;
+
+    c = ctrl_pushbutton(s, "Modify", NO_SHORTCUT, HELPCTX(no_help),
+                        quickpanel_handler, P(qp));
+    c->column = 1;
+    qp->savebutton = c;
+
+    c = ctrl_pushbutton(s, "Delete", NO_SHORTCUT, HELPCTX(no_help),
+                        quick_delete_handler, P(qp));
+    c->column = 2;
+    qp->delbutton = c;
+
+    ctrl_columns(s, 1, 100);
+
+    return qp;
 }
 
 static void help_handler(dlgcontrol *ctrl, dlgparam *dlg,
@@ -905,71 +988,7 @@ void win_setup_config_box(struct controlbox *b, HWND *hwndp, bool has_help,
      * through a Conf setting. When no session is chosen (the unnamed
      * default), the page is empty and does nothing.
      */
-    {
-        struct quickpanel_data *qp = (struct quickpanel_data *)
-            ctrl_alloc_with_free(b, sizeof(struct quickpanel_data),
-                                 quickpanel_freefn);
-
-        qp->listbox = NULL;
-        qp->namebox = NULL;
-        qp->textbox = NULL;
-        qp->newbutton = NULL;
-        qp->savebutton = NULL;
-        qp->delbutton = NULL;
-        qp->names = NULL;
-        qp->texts = NULL;
-        qp->count = 0;
-        qp->selected = -1;
-        qp->conf = NULL;
-
-        ctrl_settitle(b, "Quick Input",
-                      "Quick input items shown in this session's panel");
-        s = ctrl_getset(b, "Quick Input", "items", NULL);
-
-        /*
-         * The item list across the full width, then the name field, then
-         * the text to send, each below its own caption so the fields all
-         * line up at the same left edge, and the buttons along the bottom.
-         * The list is a drag list, so its rows can be reordered by
-         * dragging; it is tall both to fill the page height and to scroll
-         * once there are more items than fit.
-         */
-        c = ctrl_draglist(s, "Items (drag to reorder):", NO_SHORTCUT,
-                          HELPCTX(no_help), quickpanel_handler, P(qp));
-        c->column = 0;
-        c->listbox.height = 10;
-        c->listbox.nobuttons = true;   /* reordered by dragging */
-        qp->listbox = c;
-
-        ctrl_text(s, "Name:", HELPCTX(no_help));
-        c = ctrl_editbox(s, NULL, NO_SHORTCUT, 100, HELPCTX(no_help),
-                         quickpanel_handler, P(qp), P(NULL));
-        qp->namebox = c;
-
-        ctrl_text(s, "Text:", HELPCTX(no_help));
-        c = ctrl_editbox_multiline(s, NULL, 10, HELPCTX(no_help),
-                                   quickpanel_handler, P(qp), P(NULL));
-        qp->textbox = c;
-
-        ctrl_columns(s, 3, 33, 34, 33);
-
-        c = ctrl_pushbutton(s, "New", NO_SHORTCUT, HELPCTX(no_help),
-                            quickpanel_handler, P(qp));
-        c->column = 0;
-        qp->newbutton = c;
-
-        c = ctrl_pushbutton(s, "Modify", NO_SHORTCUT, HELPCTX(no_help),
-                            quickpanel_handler, P(qp));
-        c->column = 1;
-        qp->savebutton = c;
-
-        c = ctrl_pushbutton(s, "Delete", NO_SHORTCUT, HELPCTX(no_help),
-                            quick_delete_handler, P(qp));
-        c->column = 2;
-        qp->delbutton = c;
-
-        ctrl_columns(s, 1, 100);
-    }
+    quick_input_page_setup(b, false);
 
     /*
      * The File Transfer bookmarks. The paths are the ones the

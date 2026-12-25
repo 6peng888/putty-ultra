@@ -118,19 +118,7 @@ char *sftp_bookmarks_encode(char **paths, int npaths);
 void sftp_bookmarks_decode(const char *value, char ***paths, int *npaths);
 
 /*
- * The quick input items: predefined snippets offered by the title bar's
- * "Show Quick Input" panel, in the order the panel uses them. Each item is
- * stored as two NUL-terminated strings, one after another: its name, and
- * the text it sends. read returns them all (or NULL if nothing has been
- * stored yet); write replaces the whole set. The caller owns the buffer it
- * gets back.
- */
-strbuf *read_quick_inputs(void);
-void write_quick_inputs(strbuf *data);
-
-/*
- * The session-specific quick input items are stored in the session's
- * saved configuration (CONF_quick_input), as a single string holding a
+ * The quick input items are stored as a single encoded string holding a
  * run of records separated by ','; each record is the percent-encoded
  * item name, then ':', then the percent-encoded text the item sends.
  * These two helpers convert between that string and an array of
