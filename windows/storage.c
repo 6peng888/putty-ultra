@@ -37,7 +37,7 @@ DECL_WINDOWS_FUNCTION(static, HRESULT, SHGetFolderPathA,
  * Saved sessions are stored as files rather than as Registry keys, so
  * that they can be organised into folders. The arrangement is
  *
- *   %APPDATA%\PuTTY\sessions\            one file per saved session
+ *   ~\.putty\sessions\                   one file per saved session
  *       spark-4-211                      the session "spark-4-211"
  *       prod\web-01                      the session "prod/web-01"
  *
@@ -51,20 +51,27 @@ DECL_WINDOWS_FUNCTION(static, HRESULT, SHGetFolderPathA,
  * because Windows silently discards a trailing '.' or space).
  * ====================================================================== */
 
-#define SESSIONS_SUBDIR   "PuTTY\\sessions"
-#define SESSIONS_MARKER   "PuTTY\\.sessions-migrated"
-#define SESSIONS_TEMPFILE "PuTTY\\.sessions-saving"
-#define SESSIONS_ORDER    "PuTTY\\.sessions-order"
-#define SESSIONS_EXPANDED "PuTTY\\.sessions-expanded"
+/*
+ * Everything PuTTY saves - saved sessions and their arrangement files,
+ * application-wide preferences, quick input items, and the local secret
+ * key used to encrypt passwords - lives in the `~/.putty' directory
+ * (that is, %USERPROFILE%\.putty on Windows). This matches PuTTY's
+ * behaviour on Unix, so the whole directory can be copied between
+ * machines unchanged.
+ */
+#define PUTTY_DIR_SUBDIR  ".putty"
+
+#define SESSIONS_SUBDIR   ".putty\\sessions"
+#define SESSIONS_MARKER   ".putty\\.sessions-migrated"
+#define SESSIONS_TEMPFILE ".putty\\.sessions-saving"
+#define SESSIONS_ORDER    ".putty\\.sessions-order"
+#define SESSIONS_EXPANDED ".putty\\.sessions-expanded"
 
 /*
  * The local secret key used to encrypt saved passwords; see the long
- * comment at the end of this file. It deliberately lives in ~/.putty
- * rather than in %APPDATA%\PuTTY alongside the sessions: the latter
- * directory is easy to copy wholesale to another machine, and the key
- * must not be copied with it.
+ * comment at the end of this file.
  */
-#define SECRET_KEY_SUBDIR   ".putty"
+#define SECRET_KEY_SUBDIR   PUTTY_DIR_SUBDIR
 #define SECRET_KEY_FILENAME "local_secret.key"
 #define SECRET_KEY_BYTES    32
 #define PASSWORD_PREFIX     "AES1:"
@@ -74,60 +81,21 @@ DECL_WINDOWS_FUNCTION(static, HRESULT, SHGetFolderPathA,
 static void migrate_registry_sessions_if_needed(void);
 static void migrate_registry_session(HKEY parent, const char *subname,
                                      const char *sessionname);
+static const char *home_dir(void);
 
-/*
- * Find the user's roaming Application Data directory, where we keep
- * saved sessions.
- */
-static const char *appdata_dir(void)
-{
-    static bool tried = false;
-    static char *cached = NULL;
-
-    if (!tried) {
-        char path[MAX_PATH + 1];
-        DWORD len;
-
-        tried = true;
-
-        /*
-         * %APPDATA% normally names the same directory as
-         * CSIDL_APPDATA, so prefer the environment variable, and fall
-         * back to the shell's idea of the user's profile if it isn't
-         * set for some reason.
-         */
-        len = GetEnvironmentVariable("APPDATA", path, lenof(path));
-        if (len > 0 && len < lenof(path))
-            return cached = dupstr(path);
-
-        if (!tried_shgetfolderpath) {
-            shell32_module = load_system32_dll("shell32.dll");
-            GET_WINDOWS_FUNCTION(shell32_module, SHGetFolderPathA);
-            tried_shgetfolderpath = true;
-        }
-        if (p_SHGetFolderPathA &&
-            SUCCEEDED(p_SHGetFolderPathA(NULL, CSIDL_APPDATA, NULL,
-                                         SHGFP_TYPE_CURRENT, path)))
-            cached = dupstr(path);
-    }
-
-    return cached;
-}
-
-/* Return a path of the form %APPDATA%\<subpath>, or NULL. */
+/* Return a path of the form %USERPROFILE%\<subpath>, or NULL. */
 static char *appdata_subpath(const char *subpath)
 {
-    const char *dir = appdata_dir();
+    const char *dir = home_dir();
     if (!dir)
         return NULL;
     return dupcat(dir, "\\", subpath);
 }
 
 /*
- * Find the user's home directory, which is where the local secret key
- * lives (in ~/.putty/), as opposed to %APPDATA% where the sessions
- * live. %USERPROFILE% is the usual definition of `~' on Windows; fall
- * back to the shell's idea of the profile directory.
+ * Find the user's home directory: everything PuTTY saves lives under
+ * ~/.putty within it. %USERPROFILE% is the usual definition of `~' on
+ * Windows; fall back to the shell's idea of the profile directory.
  */
 static const char *home_dir(void)
 {
@@ -227,6 +195,87 @@ static bool create_dir_tree(const char *path)
 
     sfree(copy);
     return ok;
+}
+
+/*
+ * Move a single file from `src' to `dst', replacing `dst' if it
+ * already exists. Returns true on success.
+ */
+static bool move_file(const char *src, const char *dst)
+{
+    return MoveFileEx(src, dst, MOVEFILE_REPLACE_EXISTING) != 0;
+}
+
+/*
+ * Recursively move the contents of directory `src' into directory
+ * `dst', creating `dst' and any subdirectories as needed. Files that
+ * already exist in `dst' are left alone, so re-running this after a
+ * partial migration can't clobber newer data; the source copy of such
+ * a file is simply deleted once we know `dst' has it. Empty
+ * directories in `src' are removed afterwards.
+ */
+static void move_dir_contents(const char *src, const char *dst)
+{
+    char *pattern = dupcat(src, "\\*");
+    WIN32_FIND_DATA fd;
+    HANDLE h = FindFirstFile(pattern, &fd);
+
+    sfree(pattern);
+
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+
+    ensure_dir(dst);
+
+    do {
+        char *ssub, *dsub;
+
+        if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, ".."))
+            continue;
+
+        ssub = dupcat(src, "\\", fd.cFileName);
+        dsub = dupcat(dst, "\\", fd.cFileName);
+
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            move_dir_contents(ssub, dsub);
+            RemoveDirectory(ssub);
+        } else {
+            if (!move_file(ssub, dsub) && path_exists(dsub))
+                DeleteFile(ssub);
+        }
+
+        sfree(ssub);
+        sfree(dsub);
+    } while (FindNextFile(h, &fd));
+
+    FindClose(h);
+}
+
+/*
+ * Up to and including version 0.xx, PuTTY saved its sessions,
+ * preferences and quick input items under %APPDATA%\PuTTY. It now uses
+ * ~/.putty, matching PuTTY on Unix. On the first run after the change,
+ * if the old directory exists and the new one does not, move its
+ * contents across so saved sessions aren't lost. (The local secret key
+ * used to encrypt passwords already lived in ~/.putty, so it is
+ * unaffected.)
+ */
+static void migrate_appdata_dir_if_needed(void)
+{
+    const char *home = home_dir();
+    char *old_dir, *new_dir;
+
+    if (!home)
+        return;
+
+    old_dir = dupcat(home, "\\AppData\\Roaming\\PuTTY");
+    new_dir = dupcat(home, "\\", PUTTY_DIR_SUBDIR);
+
+    if (path_exists(old_dir) && !path_exists(new_dir))
+        move_dir_contents(old_dir, new_dir);
+
+    sfree(old_dir);
+    sfree(new_dir);
 }
 
 static int hexval(char c)
@@ -351,6 +400,7 @@ static const char *sessions_root(void)
         tried = true;
         cached = appdata_subpath(SESSIONS_SUBDIR);
         if (cached) {
+            migrate_appdata_dir_if_needed();
             create_dir_tree(cached);
             migrate_registry_sessions_if_needed();
         }
@@ -373,7 +423,7 @@ static char *session_name_to_path(const char *name, char **errmsg)
     if (!root) {
         if (errmsg)
             *errmsg = dupstr("Unable to find the folder in which to save "
-                             "sessions:\nno %APPDATA% directory is available");
+                             "sessions:\nno home directory is available");
         return NULL;
     }
 
@@ -1380,7 +1430,10 @@ void enum_settings_finish(settings_e *e)
 /* Read one of those files, or return NULL if there isn't one. */
 static strbuf *read_arrangement_file(const char *subpath)
 {
-    char *path = appdata_subpath(subpath);
+    char *path;
+
+    migrate_appdata_dir_if_needed();
+    path = appdata_subpath(subpath);
     strbuf *sb = NULL;
 
     if (path) {
@@ -1632,12 +1685,15 @@ bool gui_prefs_reload_if_changed(struct gui_prefs *prefs)
 void gui_prefs_save(const struct gui_prefs *prefs)
 {
     strbuf *sb;
-    char *dir = appdata_subpath("PuTTY");
+    char *dir = appdata_subpath(PUTTY_DIR_SUBDIR);
 
     /*
      * The file lives in the same directory as the saved sessions, which
-     * may not exist yet if the user has never saved one.
+     * may not exist yet if the user has never saved one. Do the
+     * migration first, so that creating the directory here can't stop
+     * the old %APPDATA%\PuTTY tree from being moved across.
      */
+    migrate_appdata_dir_if_needed();
     if (dir) {
         create_dir_tree(dir);
         sfree(dir);
@@ -2639,12 +2695,9 @@ void cleanup_all(void)
  *
  *     %USERPROFILE%\.putty\local_secret.key
  *
- * (that is, ~/.putty/local_secret.key), deliberately *not* in
- * %APPDATA%\PuTTY with the sessions: that directory is easy to copy
- * wholesale to another machine, and the key must not be copied with
- * it. The file is 32 random bytes, generated the first time PuTTY
- * needs it (normally at startup, or the first time a password is
- * saved).
+ * (that is, ~/.putty/local_secret.key), alongside the sessions. The
+ * file is 32 random bytes, generated the first time PuTTY needs it
+ * (normally at startup, or the first time a password is saved).
  *
  * Passwords are encrypted with AES-256 in CBC mode, with a fresh
  * random IV for each one. The stored value is
