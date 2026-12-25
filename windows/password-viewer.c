@@ -299,8 +299,8 @@ static void load_session_list(void)
  *
  * This mirrors the main configuration box: sessions whose names contain
  * '/' are arranged into folders, in the order recorded in the main
- * program's .sessions-order file, and folders are expanded according to
- * its .sessions-expanded file.
+ * program's .sessions-state file, and folders are expanded according to
+ * the same file.
  */
 
 static void free_order(void)

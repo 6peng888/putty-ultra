@@ -62,10 +62,8 @@ DECL_WINDOWS_FUNCTION(static, HRESULT, SHGetFolderPathA,
 #define PUTTY_DIR_SUBDIR  ".putty"
 
 #define SESSIONS_SUBDIR   ".putty\\sessions"
-#define SESSIONS_MARKER   ".putty\\.sessions-migrated"
 #define SESSIONS_TEMPFILE ".putty\\.sessions-saving"
-#define SESSIONS_ORDER    ".putty\\.sessions-order"
-#define SESSIONS_EXPANDED ".putty\\.sessions-expanded"
+#define SESSIONS_STATE    ".putty\\.sessions-state"
 
 /*
  * The local secret key used to encrypt saved passwords; see the long
@@ -1414,91 +1412,291 @@ void enum_settings_finish(settings_e *e)
 }
 
 /* ======================================================================
- * How the user has arranged the saved sessions: the order they have
- * dragged them into, and which folders they have open.
+ * How the user has arranged the saved sessions, and a few other bits
+ * of persistent state that describe the session list as a whole:
  *
- * Neither is part of any individual session, so each gets a file of its
- * own, in the same directory as the sessions folder but not inside it:
- * anything inside that folder would be enumerated as a session, and a
- * folder full of sessions is likely to be copied about without this
- * being meaningful any more.
+ *  - the order they have dragged the sessions into,
+ *  - which folders they have open,
+ *  - whether the old Registry-based sessions have been migrated yet.
  *
- * Each file holds its entries one after another, each terminated by a
- * NUL.
+ * None of these belongs to any individual session, so they are kept in
+ * a single file of their own, in the same directory as the sessions
+ * folder but not inside it: anything inside that folder would be
+ * enumerated as a session, and a folder full of sessions is likely to
+ * be copied about without this being meaningful any more.
+ *
+ * The file is a sequence of records, each a four-byte tag followed by
+ * a four-byte little-endian length and that many bytes of payload. The
+ * two name lists store their entries back to back, each terminated by
+ * a NUL; the migration flag has no payload. Keeping them in one file
+ * means the whole session-list state is written and copied as a unit,
+ * and adding a new kind of state later is just another tag.
  * ====================================================================== */
 
-/* Read one of those files, or return NULL if there isn't one. */
-static strbuf *read_arrangement_file(const char *subpath)
+#define SESSIONS_STATE_ORDER    "ORD "
+#define SESSIONS_STATE_EXPANDED "EXP "
+#define SESSIONS_STATE_MIGRATED "MIGR"
+
+/*
+ * Before the state was kept in one file, these three were separate
+ * files, and a build from that time may have left them behind. They
+ * are read once and folded into the state file, after which they are
+ * deleted.
+ */
+#define LEGACY_SESSIONS_ORDER    ".putty\\.sessions-order"
+#define LEGACY_SESSIONS_EXPANDED ".putty\\.sessions-expanded"
+#define LEGACY_SESSIONS_MARKER   ".putty\\.sessions-migrated"
+
+/* Append a record (four-byte tag, length, payload) to `out'. */
+static void put_state_record(strbuf *out, const char *tag,
+                             const void *data, size_t len)
 {
-    char *path;
+    unsigned char hdr[8];
 
-    migrate_appdata_dir_if_needed();
-    path = appdata_subpath(subpath);
+    memcpy(hdr, tag, 4);
+    hdr[4] = (unsigned char)(len & 0xFF);
+    hdr[5] = (unsigned char)((len >> 8) & 0xFF);
+    hdr[6] = (unsigned char)((len >> 16) & 0xFF);
+    hdr[7] = (unsigned char)((len >> 24) & 0xFF);
+    put_data(out, hdr, 8);
+    if (len)
+        put_data(out, data, len);
+}
+
+/* Read a whole file into a strbuf, or return NULL if there isn't one. */
+static strbuf *read_whole_file(const char *path)
+{
     strbuf *sb = NULL;
+    HANDLE f = CreateFile(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 
-    if (path) {
-        HANDLE f = CreateFile(path, GENERIC_READ, FILE_SHARE_READ, NULL,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (f != INVALID_HANDLE_VALUE) {
-            char buf[4096];
-            DWORD got;
+    if (f != INVALID_HANDLE_VALUE) {
+        char buf[4096];
+        DWORD got;
 
-            sb = strbuf_new();
-            while (ReadFile(f, buf, sizeof(buf), &got, NULL) && got > 0)
-                put_data(sb, buf, got);
-            CloseHandle(f);
-
-            if (sb->len == 0) {        /* nothing useful in it */
-                strbuf_free(sb);
-                sb = NULL;
-            }
-        }
-        sfree(path);
+        sb = strbuf_new();
+        while (ReadFile(f, buf, sizeof(buf), &got, NULL) && got > 0)
+            put_data(sb, buf, got);
+        CloseHandle(f);
     }
 
     return sb;
 }
 
-/* Replace one of those files. */
-static void write_arrangement_file(const char *subpath, strbuf *data)
+/* Replace a file with the given data, writing to a temporary file and
+ * renaming it into place so an interrupted write leaves nothing
+ * half-written behind. */
+static bool write_whole_file(const char *path, const void *data, size_t len)
 {
-    char *path = appdata_subpath(subpath);
+    char *tmp = dupcat(path, ".tmp");
     bool ok = false;
+    HANDLE f = CreateFile(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                          FILE_ATTRIBUTE_NORMAL, NULL);
 
-    if (path) {
-        HANDLE f = CreateFile(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, NULL);
-        if (f != INVALID_HANDLE_VALUE) {
-            DWORD wrote = 0;
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD wrote = 0;
 
-            ok = WriteFile(f, data->s, data->len, &wrote, NULL) &&
-                wrote == data->len;
-            CloseHandle(f);
-        }
+        ok = WriteFile(f, data, len, &wrote, NULL) && wrote == len;
+        CloseHandle(f);
+        if (ok)
+            ok = MoveFileEx(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
         if (!ok)
-            DeleteFile(path);          /* don't leave half a file behind */
-        sfree(path);
+            DeleteFile(tmp);
     }
+    sfree(tmp);
+
+    return ok;
+}
+
+/*
+ * Fold the legacy separate state files (order, expanded folders and
+ * the migration marker) into the single state file. Runs at most once
+ * per process; the legacy files are removed once their contents have
+ * been carried over. If the state file already exists there is nothing
+ * to do beyond cleaning up any legacy files left behind.
+ */
+static void migrate_legacy_state_if_needed(void)
+{
+    static bool tried = false;
+    char *state_path, *order_path, *expanded_path, *marker_path;
+    strbuf *out;
+    bool any = false;
+
+    if (tried)
+        return;
+    tried = true;
+
+    state_path = appdata_subpath(SESSIONS_STATE);
+    if (!state_path)
+        return;
+
+    order_path = appdata_subpath(LEGACY_SESSIONS_ORDER);
+    expanded_path = appdata_subpath(LEGACY_SESSIONS_EXPANDED);
+    marker_path = appdata_subpath(LEGACY_SESSIONS_MARKER);
+
+    out = strbuf_new();
+
+    if (!path_exists(state_path)) {
+        if (order_path && path_exists(order_path)) {
+            strbuf *data = read_whole_file(order_path);
+            if (data) {
+                if (data->len > 0)
+                    put_state_record(out, SESSIONS_STATE_ORDER,
+                                     data->s, data->len);
+                strbuf_free(data);
+            }
+            any = true;
+        }
+        if (expanded_path && path_exists(expanded_path)) {
+            strbuf *data = read_whole_file(expanded_path);
+            if (data) {
+                if (data->len > 0)
+                    put_state_record(out, SESSIONS_STATE_EXPANDED,
+                                     data->s, data->len);
+                strbuf_free(data);
+            }
+            any = true;
+        }
+        if (marker_path && path_exists(marker_path)) {
+            put_state_record(out, SESSIONS_STATE_MIGRATED, "1", 1);
+            any = true;
+        }
+        if (any)
+            write_whole_file(state_path, out->s, out->len);
+    }
+
+    if (order_path)
+        DeleteFile(order_path);
+    if (expanded_path)
+        DeleteFile(expanded_path);
+    if (marker_path)
+        DeleteFile(marker_path);
+
+    strbuf_free(out);
+    sfree(order_path);
+    sfree(expanded_path);
+    sfree(marker_path);
+    sfree(state_path);
+}
+
+/* Read one record of the state file, or NULL if it isn't there. */
+static strbuf *read_state_record(const char *tag)
+{
+    char *path;
+    strbuf *file = NULL, *payload = NULL;
+
+    migrate_appdata_dir_if_needed();
+    migrate_legacy_state_if_needed();
+    path = appdata_subpath(SESSIONS_STATE);
+
+    if (path)
+        file = read_whole_file(path);
+
+    if (file) {
+        size_t i = 0;
+
+        while (i + 8 <= file->len) {
+            const unsigned char *p = (const unsigned char *)file->s + i;
+            size_t len = ((size_t)p[4]) | ((size_t)p[5] << 8) |
+                ((size_t)p[6] << 16) | ((size_t)p[7] << 24);
+
+            if (i + 8 + len > file->len)
+                break;                 /* truncated record: give up */
+
+            if (!memcmp(p, tag, 4)) {
+                payload = strbuf_new();
+                put_data(payload, p + 8, len);
+                break;
+            }
+
+            i += 8 + len;
+        }
+
+        strbuf_free(file);
+    }
+
+    if (payload && payload->len == 0) {
+        strbuf_free(payload);
+        payload = NULL;                /* nothing useful in it */
+    }
+
+    sfree(path);
+    return payload;
+}
+
+/*
+ * Add or replace one record of the state file, leaving the others as
+ * they are. Passing a NULL or empty `data' removes the record.
+ */
+static void write_state_record(const char *tag, strbuf *data)
+{
+    char *path;
+    strbuf *file = NULL, *out;
+    size_t i = 0;
+
+    migrate_appdata_dir_if_needed();
+    migrate_legacy_state_if_needed();
+    path = appdata_subpath(SESSIONS_STATE);
+    if (!path)
+        return;
+
+    /* Read the existing file, if any, so the other records survive. */
+    file = read_whole_file(path);
+
+    out = strbuf_new();
+
+    /*
+     * Copy across every record whose tag isn't the one we're writing,
+     * then append the new value (if any) at the end.
+     */
+    if (file) {
+        while (i + 8 <= file->len) {
+            const unsigned char *p = (const unsigned char *)file->s + i;
+            size_t len = ((size_t)p[4]) | ((size_t)p[5] << 8) |
+                ((size_t)p[6] << 16) | ((size_t)p[7] << 24);
+            size_t reclen;
+
+            if (i + 8 + len > file->len)
+                break;
+
+            reclen = 8 + len;
+            if (memcmp(p, tag, 4) != 0)
+                put_data(out, p, reclen);
+
+            i += reclen;
+        }
+    }
+
+    if (data && data->len > 0) {
+        put_state_record(out, tag, data->s, data->len);
+    }
+
+    write_whole_file(path, out->s, out->len);
+
+    strbuf_free(out);
+    if (file)
+        strbuf_free(file);
+    sfree(path);
 }
 
 strbuf *read_sessions_order(void)
 {
-    return read_arrangement_file(SESSIONS_ORDER);
+    return read_state_record(SESSIONS_STATE_ORDER);
 }
 
 void write_sessions_order(strbuf *data)
 {
-    write_arrangement_file(SESSIONS_ORDER, data);
+    write_state_record(SESSIONS_STATE_ORDER, data);
 }
 
 strbuf *read_expanded_folders(void)
 {
-    return read_arrangement_file(SESSIONS_EXPANDED);
+    return read_state_record(SESSIONS_STATE_EXPANDED);
 }
 
 void write_expanded_folders(strbuf *data)
 {
-    write_arrangement_file(SESSIONS_EXPANDED, data);
+    write_state_record(SESSIONS_STATE_EXPANDED, data);
 }
 
 /* ======================================================================
@@ -1512,7 +1710,7 @@ void write_expanded_folders(strbuf *data)
  * has added.
  * ====================================================================== */
 
-#define GUI_PREFS_FILE    "PuTTY\\.preferences"
+#define GUI_PREFS_FILE    ".putty\\.preferences"
 
 /*
  * The version of the preferences file that the values in memory were
@@ -1610,6 +1808,7 @@ void gui_prefs_load(struct gui_prefs *prefs)
 {
     strbuf *sb;
     const char *p, *end;
+    char *path = appdata_subpath(GUI_PREFS_FILE);
 
     /* Everything is on unless the file says otherwise. */
     prefs->ctrl_digit_switch = true;
@@ -1628,7 +1827,8 @@ void gui_prefs_load(struct gui_prefs *prefs)
     prefs->fullscreen_on_alt_enter = false;
     prefs->close_on_exit = AUTO;
 
-    sb = read_arrangement_file(GUI_PREFS_FILE);
+    sb = path ? read_whole_file(path) : NULL;
+    sfree(path);
     if (!sb) {
         gui_prefs_stamp_valid = false;
         return;
@@ -1722,7 +1922,13 @@ void gui_prefs_save(const struct gui_prefs *prefs)
     put_fmt(sb, "close_on_exit=%d\r\n",
             prefs->close_on_exit == FORCE_OFF ? 0 :
             prefs->close_on_exit == FORCE_ON ? 1 : 2);
-    write_arrangement_file(GUI_PREFS_FILE, sb);
+    {
+        char *path = appdata_subpath(GUI_PREFS_FILE);
+        if (path) {
+            write_whole_file(path, sb->s, sb->len);
+            sfree(path);
+        }
+    }
     strbuf_free(sb);
 
     gui_prefs_stamp_valid = gui_prefs_file_stamp(&gui_prefs_stamp);
@@ -1737,16 +1943,23 @@ void gui_prefs_save(const struct gui_prefs *prefs)
  * replaces the whole set.
  * ====================================================================== */
 
-#define QUICK_INPUTS      "PuTTY\\.quick-input"
+#define QUICK_INPUTS      ".putty\\.quick-input"
 
 strbuf *read_quick_inputs(void)
 {
-    return read_arrangement_file(QUICK_INPUTS);
+    char *path = appdata_subpath(QUICK_INPUTS);
+    strbuf *sb = path ? read_whole_file(path) : NULL;
+    sfree(path);
+    return sb;
 }
 
 void write_quick_inputs(strbuf *data)
 {
-    write_arrangement_file(QUICK_INPUTS, data);
+    char *path = appdata_subpath(QUICK_INPUTS);
+    if (path) {
+        write_whole_file(path, data->s, data->len);
+        sfree(path);
+    }
 }
 
 /*
@@ -1968,15 +2181,14 @@ static void migrate_registry_session(HKEY parent, const char *subname,
 
 static void migrate_registry_sessions_if_needed(void)
 {
-    char *marker = appdata_subpath(SESSIONS_MARKER);
     HKEY key;
     int i;
 
-    if (!marker)
-        return;
-
-    if (path_exists(marker)) {
-        sfree(marker);
+    if (read_state_record(SESSIONS_STATE_MIGRATED)) {
+        /*
+         * The migration has already been done; the flag record being
+         * present is how we know.
+         */
         return;
     }
 
@@ -2003,13 +2215,11 @@ static void migrate_registry_sessions_if_needed(void)
     }
 
     {
-        HANDLE f = CreateFile(marker, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, NULL);
-        if (f != INVALID_HANDLE_VALUE)
-            CloseHandle(f);
+        strbuf *flag = strbuf_new();
+        put_byte(flag, '1');
+        write_state_record(SESSIONS_STATE_MIGRATED, flag);
+        strbuf_free(flag);
     }
-
-    sfree(marker);
 }
 
 /* Delete a directory and everything in it. */
@@ -2616,17 +2826,7 @@ void cleanup_all(void)
             DeleteFile(path);
             sfree(path);
         }
-        path = appdata_subpath(SESSIONS_MARKER);
-        if (path) {
-            DeleteFile(path);
-            sfree(path);
-        }
-        path = appdata_subpath(SESSIONS_ORDER);
-        if (path) {
-            DeleteFile(path);
-            sfree(path);
-        }
-        path = appdata_subpath(SESSIONS_EXPANDED);
+        path = appdata_subpath(SESSIONS_STATE);
         if (path) {
             DeleteFile(path);
             sfree(path);
