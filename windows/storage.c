@@ -1672,147 +1672,16 @@ void gui_prefs_save(const struct gui_prefs *prefs)
     gui_prefs_stamp_valid = gui_prefs_file_stamp(&gui_prefs_stamp);
 }
 
-/* ======================================================================
- * Path bookmarks for the file-transfer window.
- *
- * The bookmarks belong to a saved session - each one has its own list
- * for the local pane and for the remote one - and are kept in the same
- * directory as the session arrangement files, in one file holding every
- * session's entries.
- *
- * The file is a sequence of NUL-terminated records, each starting with
- * a letter saying what it is: 'S' starts a session and names it, 'L' is
- * a local bookmark and 'R' a remote one. Records are positional only in
- * so far as they follow the 'S' they belong to; anything before the
- * first 'S' is ignored.
- * ====================================================================== */
-
-#define SFTP_BOOKMARKS    "PuTTY\\.sftp-bookmarks"
-
 /*
  * ======================================================================
- * The quick input items (the title bar's "Show Quick Input" panel).
- *
- * The file is a sequence of NUL-terminated strings, two per item: the
- * item's name, and the text it sends. The order is the order the panel
- * uses. It is written whole, so a change in one window replaces the whole
- * set.
+ * The shared quick input items (the title bar's "Show Quick Input"
+ * panel), used by windows not started from a saved session. The file is
+ * a sequence of NUL-terminated strings, two per item: the item's name,
+ * and the text it sends. It is written whole, so a change in one window
+ * replaces the whole set.
  * ====================================================================== */
 
 #define QUICK_INPUTS      "PuTTY\\.quick-input"
-
-/* Visit every record of the bookmarks file. */
-typedef void (*bookmark_record_fn)(void *ctx, const char *rec, size_t len);
-
-static void scan_bookmark_records(strbuf *sb, bookmark_record_fn fn, void *ctx)
-{
-    const char *p, *end;
-
-    if (!sb)
-        return;
-
-    p = sb->s;
-    end = sb->s + sb->len;
-    while (p < end) {
-        const char *z = memchr(p, '\0', (size_t)(end - p));
-        size_t len = z ? (size_t)(z - p) : (size_t)(end - p);
-
-        if (len)
-            fn(ctx, p, len);
-        p += len + 1;
-    }
-}
-
-struct bm_read_ctx {
-    const char *session;
-    bool inside;
-    strbuf *out;
-};
-
-static void bm_read_record(void *vctx, const char *rec, size_t len)
-{
-    struct bm_read_ctx *ctx = (struct bm_read_ctx *)vctx;
-
-    if (rec[0] == 'S') {
-        ctx->inside = (strlen(ctx->session) == len - 1 &&
-                       !memcmp(rec + 1, ctx->session, len - 1));
-    } else if (ctx->inside && (rec[0] == 'L' || rec[0] == 'R')) {
-        if (!ctx->out)
-            ctx->out = strbuf_new();
-        put_data(ctx->out, rec, len + 1);
-    }
-}
-
-strbuf *read_sftp_bookmarks(const char *session)
-{
-    strbuf *all, *ret;
-    struct bm_read_ctx ctx;
-
-    if (!session || !*session)
-        return NULL;
-
-    all = read_arrangement_file(SFTP_BOOKMARKS);
-    ctx.session = session;
-    ctx.inside = false;
-    ctx.out = NULL;
-    scan_bookmark_records(all, bm_read_record, &ctx);
-    if (all)
-        strbuf_free(all);
-
-    ret = ctx.out;
-    return ret;
-}
-
-struct bm_write_ctx {
-    const char *session;
-    bool inside;
-    strbuf *out;
-};
-
-static void bm_write_record(void *vctx, const char *rec, size_t len)
-{
-    struct bm_write_ctx *ctx = (struct bm_write_ctx *)vctx;
-
-    if (rec[0] == 'S') {
-        ctx->inside = (strlen(ctx->session) == len - 1 &&
-                       !memcmp(rec + 1, ctx->session, len - 1));
-        if (ctx->inside)
-            return;                    /* its entries are rewritten below */
-    } else if (ctx->inside) {
-        if (rec[0] == 'L' || rec[0] == 'R')
-            return;                    /* replaced by the new list */
-    }
-    put_data(ctx->out, rec, len);
-    put_byte(ctx->out, '\0');
-}
-
-void write_sftp_bookmarks(const char *session, strbuf *entries)
-{
-    strbuf *all, *out;
-    struct bm_write_ctx ctx;
-
-    if (!session || !*session)
-        return;
-
-    all = read_arrangement_file(SFTP_BOOKMARKS);
-    out = strbuf_new();
-    ctx.session = session;
-    ctx.inside = false;
-    ctx.out = out;
-    scan_bookmark_records(all, bm_write_record, &ctx);
-    if (all)
-        strbuf_free(all);
-
-    if (entries && entries->len) {
-        put_byte(out, 'S');
-        put_data(out, session, strlen(session));
-        put_byte(out, '\0');
-        put_data(out, entries->s, entries->len);
-    }
-
-    write_arrangement_file(SFTP_BOOKMARKS, out);
-    strbuf_free(out);
-}
 
 strbuf *read_quick_inputs(void)
 {
@@ -1933,6 +1802,56 @@ void quick_input_list_decode(const char *value,
             (*names)[*count] = name;
             (*texts)[*count] = text;
             (*count)++;
+        }
+
+        if (!comma)
+            break;
+        p = comma + 1;
+    }
+}
+
+/*
+ * Encoding for the file-transfer window's path bookmarks kept in
+ * CONF_sftp_bookmarks_l and CONF_sftp_bookmarks_r.
+ *
+ * Like the quick input items, the value is a run of records separated by
+ * ',', each record being a percent-encoded directory.
+ */
+char *sftp_bookmarks_encode(char **paths, int npaths)
+{
+    strbuf *sb = strbuf_new();
+
+    for (int i = 0; i < npaths; i++) {
+        if (i)
+            put_byte(sb, ',');
+        sq_encode_field(sb, paths[i]);
+    }
+
+    return strbuf_to_str(sb);
+}
+
+/*
+ * Parse a CONF_sftp_bookmarks_l/r value into a bookmark list (the
+ * caller frees the strings and array with sfree). Malformed records are
+ * skipped. The output array may be NULL with a count of 0 when there
+ * are no bookmarks.
+ */
+void sftp_bookmarks_decode(const char *value, char ***paths, int *npaths)
+{
+    const char *p = value ? value : "";
+
+    *paths = NULL;
+    *npaths = 0;
+
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        const char *rec_end = comma ? comma : p + strlen(p);
+        char *path;
+
+        if (rec_end > p) {
+            path = sq_decode_field(p, rec_end);
+            *paths = sresize(*paths, *npaths + 1, char *);
+            (*paths)[(*npaths)++] = path;
         }
 
         if (!comma)

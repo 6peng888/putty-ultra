@@ -32,7 +32,7 @@
 
 #include "putty.h"
 #include "i18n.h"
-#include "storage.h"           /* read_sftp_bookmarks: the saved paths */
+#include "storage.h"           /* CONF_sftp_bookmarks_l/r: the saved paths */
 #include "ssh.h"
 #include "ssh/channel.h"
 #include "ssh/sftp.h"
@@ -375,6 +375,7 @@ struct SftpGui {
     /* The saved session this page belongs to, or NULL if it wasn't
      * started from one; path bookmarks are kept per saved session. */
     char *sessname;
+    Conf *conf;                 /* that session's config, or NULL */
 
     /*
      * A bookmark being unsaved from a drop-down. The removal itself runs
@@ -463,6 +464,7 @@ static SftpGui *sg_windows;     /* every open connection page */
 static const char *sg_startup_error;
 static bool sg_pending_scp;     /* mode for the page being created */
 static const char *sg_pending_sessname; /* saved session it belongs to */
+static Conf *sg_pending_conf;   /* that session's config, or NULL */
 
 /*
  * The main-window partition itself: one child window of the session
@@ -482,6 +484,7 @@ static bool sg_active_supported;
 static bool sg_active_session;  /* there is an active session tab */
 static wchar_t *sg_active_label;
 static char *sg_active_sessname;
+static Conf *sg_active_conf;    /* the active session's config, or NULL */
 static bool sg_root_destroying;
 
 static SftpGui *sg_by_client(struct sftp_client *client)
@@ -537,7 +540,8 @@ static HWND sg_root_get(HWND parent);
 static void sg_root_sync(void);
 static void sg_root_layout(void);
 static void sg_connect(HWND parent, Backend *be, bool scp,
-                       const wchar_t *tab_label, const char *sessname);
+                       const wchar_t *tab_label, const char *sessname,
+                       Conf *conf);
 
 /* ----------------------------------------------------------------------
  * Small helpers.
@@ -1317,9 +1321,9 @@ static int sg_icon_for_path(const wchar_t *wpath)
  * Path bookmarks.
  *
  * Each saved session remembers its own local directories and its own
- * remote ones (see read_sftp_bookmarks in storage.c). They head the
- * lists of the path boxes' drop-downs, and the button beside each path
- * box saves the directory the pane is in - or unsaves it, if it is
+ * remote ones (kept in the session's CONF_sftp_bookmarks_l/r). They head
+ * the lists of the path boxes' drop-downs, and the button beside each
+ * path box saves the directory the pane is in - or unsaves it, if it is
  * already there.
  */
 
@@ -1351,56 +1355,58 @@ static void sg_bm_delete(struct SgPane *p, int idx)
     p->nbmarks--;
 }
 
-/* Write this page's bookmarks back, unless there is no saved session to
- * keep them under (in which case they last as long as the window). */
+/* Write this page's bookmarks back into the session's config, unless
+ * there is no saved session to keep them under (in which case they last
+ * as long as the window). Each pane has its own config option. */
 static void sg_bm_save(SftpGui *g)
 {
-    strbuf *sb;
+    char *value;
 
-    if (!g->sessname)
+    if (!g->conf || !g->sessname || !*g->sessname)
         return;
 
-    sb = strbuf_new();
-    for (int i = 0; i < g->lcl.nbmarks; i++) {
-        put_byte(sb, 'L');
-        put_data(sb, g->lcl.bmarks[i], strlen(g->lcl.bmarks[i]));
-        put_byte(sb, '\0');         /* records are NUL-terminated */
+    value = sftp_bookmarks_encode(g->lcl.bmarks, g->lcl.nbmarks);
+    conf_set_str(g->conf, CONF_sftp_bookmarks_l, value);
+    sfree(value);
+
+    value = sftp_bookmarks_encode(g->rmt.bmarks, g->rmt.nbmarks);
+    conf_set_str(g->conf, CONF_sftp_bookmarks_r, value);
+    sfree(value);
+
+    /* Persist the session's config, so the change survives a restart. */
+    {
+        char *errmsg = save_settings(g->sessname, g->conf);
+        if (errmsg)
+            sfree(errmsg);
     }
-    for (int i = 0; i < g->rmt.nbmarks; i++) {
-        put_byte(sb, 'R');
-        put_data(sb, g->rmt.bmarks[i], strlen(g->rmt.bmarks[i]));
-        put_byte(sb, '\0');
-    }
-    write_sftp_bookmarks(g->sessname, sb);
-    strbuf_free(sb);
 }
 
-/* Read this page's bookmarks, if the session has any saved. */
+/* Read this page's bookmarks out of the session's config. */
 static void sg_bm_load(SftpGui *g)
 {
-    strbuf *sb = read_sftp_bookmarks(g->sessname);
-    const char *p, *end;
+    char **paths = NULL;
+    int npaths = 0;
 
-    if (!sb)
+    if (!g->conf)
         return;
 
-    p = sb->s;
-    end = sb->s + sb->len;
-    while (p < end) {
-        const char *z = memchr(p, '\0', (size_t)(end - p));
-        size_t len = z ? (size_t)(z - p) : (size_t)(end - p);
-
-        if (len > 1 && (p[0] == 'L' || p[0] == 'R')) {
-            char *path = snewn(len, char);
-
-            memcpy(path, p + 1, len - 1);
-            path[len - 1] = '\0';
-            sg_bm_insert(p[0] == 'L' ? &g->lcl : &g->rmt, path);
-            sfree(path);
-        }
-        p += len + 1;
+    sftp_bookmarks_decode(conf_get_str(g->conf, CONF_sftp_bookmarks_l),
+                          &paths, &npaths);
+    for (int i = 0; i < npaths; i++) {
+        sg_bm_insert(&g->lcl, paths[i]);
+        sfree(paths[i]);
     }
-    strbuf_free(sb);
+    sfree(paths);
+
+    paths = NULL;
+    npaths = 0;
+    sftp_bookmarks_decode(conf_get_str(g->conf, CONF_sftp_bookmarks_r),
+                          &paths, &npaths);
+    for (int i = 0; i < npaths; i++) {
+        sg_bm_insert(&g->rmt, paths[i]);
+        sfree(paths[i]);
+    }
+    sfree(paths);
 }
 
 /* One pane's "Bookmark" button: save that pane's directory, or unsave it
@@ -5835,7 +5841,7 @@ static void sg_free(SftpGui *g, bool channel_still_ours)
 }
 
 static SftpGui *sg_create(HWND hwnd, Backend *be, bool scp,
-                          const char *sessname)
+                          const char *sessname, Conf *conf)
 {
     SftpGui *g = snew(SftpGui);
     wchar_t wcwd[MAX_PATH];
@@ -5849,8 +5855,10 @@ static SftpGui *sg_create(HWND hwnd, Backend *be, bool scp,
     g->lfh = INVALID_HANDLE_VALUE;
     g->pend = SG_P_NONE;
     g->rmt.cwd = dupstr("/");
-    if (sessname && *sessname)
+    if (sessname && *sessname) {
         g->sessname = dupstr(sessname);
+        g->conf = conf;
+    }
 
     sg_create_controls(g);
     sg_bm_load(g);
@@ -5924,7 +5932,8 @@ static LRESULT CALLBACK SgWndProc(HWND hwnd, UINT msg, WPARAM wParam,
       case WM_CREATE: {
         CREATESTRUCTW *cs = (CREATESTRUCTW *)lParam;
         SftpGui *ng = sg_create(hwnd, (Backend *)cs->lpCreateParams,
-                                sg_pending_scp, sg_pending_sessname);
+                                sg_pending_scp, sg_pending_sessname,
+                                sg_pending_conf);
         if (!ng)
             return -1;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)ng);
@@ -6338,7 +6347,8 @@ static LRESULT CALLBACK SgWndProc(HWND hwnd, UINT msg, WPARAM wParam,
  */
 
 static void sg_set_active(Backend *be, bool supported,
-                          const wchar_t *tab_label, const char *sessname)
+                          const wchar_t *tab_label, const char *sessname,
+                          Conf *conf)
 {
     const wchar_t *wl = tab_label ? tab_label : L"";
     const char *sn = sessname ? sessname : "";
@@ -6346,6 +6356,7 @@ static void sg_set_active(Backend *be, bool supported,
     sg_active_be = be;
     sg_active_supported = supported;
     sg_active_session = (tab_label != NULL);
+    sg_active_conf = conf;
     if (!sg_active_label || wcscmp(sg_active_label, wl)) {
         sfree(sg_active_label);
         sg_active_label = sg_dupw(wl);
@@ -6592,7 +6603,8 @@ static LRESULT CALLBACK SgRootProc(HWND hwnd, UINT msg, WPARAM wParam,
             }
             if (sg_active_be && sg_active_supported) {
                 sg_connect(sg_frame_parent, sg_active_be, scp,
-                           sg_active_label, sg_active_sessname);
+                           sg_active_label, sg_active_sessname,
+                           sg_active_conf);
                 sg_root_sync();
             }
             return 0;
@@ -6712,11 +6724,11 @@ void sftpgui_panel_set_width(int width)
 
 void sftpgui_frame_layout(HWND parent, Backend *active_be, bool supported,
                           const wchar_t *tab_label, const char *session_name,
-                          const RECT *rc)
+                          Conf *session_conf, const RECT *rc)
 {
     if (parent)
         sg_frame_parent = parent;
-    sg_set_active(active_be, supported, tab_label, session_name);
+    sg_set_active(active_be, supported, tab_label, session_name, session_conf);
 
     if (!sg_panel_visible || !rc || !parent) {
         if (sg_root_hwnd && IsWindow(sg_root_hwnd))
@@ -6747,7 +6759,8 @@ void sftpgui_tab_label_changed(Backend *be, const wchar_t *tab_label)
 }
 
 static void sg_connect(HWND parent, Backend *be, bool scp,
-                       const wchar_t *tab_label, const char *sessname)
+                       const wchar_t *tab_label, const char *sessname,
+                       Conf *conf)
 {
     static bool registered;
     HINSTANCE inst = GetModuleHandleW(NULL);
@@ -6791,6 +6804,7 @@ static void sg_connect(HWND parent, Backend *be, bool scp,
     sg_startup_error = NULL;
     sg_pending_scp = scp;
     sg_pending_sessname = sessname;
+    sg_pending_conf = conf;
 
     page = CreateWindowExW(0, SG_CLASSNAME, L"",
                            WS_CHILD | WS_CLIPCHILDREN | WS_HSCROLL,
@@ -6810,22 +6824,23 @@ static void sg_connect(HWND parent, Backend *be, bool scp,
 }
 
 static void sg_open(HWND parent, Backend *be, bool scp,
-                    const wchar_t *tab_label, const char *sessname)
+                    const wchar_t *tab_label, const char *sessname,
+                    Conf *conf)
 {
     sg_panel_visible = true;
     sg_frame_parent = parent;
-    sg_connect(parent, be, scp, tab_label, sessname);
+    sg_connect(parent, be, scp, tab_label, sessname, conf);
     sg_root_sync();
 }
 
 void sftp_gui_open(HWND parent, Backend *be, const wchar_t *tab_label,
-                   const char *session_name)
+                   const char *session_name, Conf *session_conf)
 {
-    sg_open(parent, be, false, tab_label, session_name);
+    sg_open(parent, be, false, tab_label, session_name, session_conf);
 }
 
 void scp_gui_open(HWND parent, Backend *be, const wchar_t *tab_label,
-                  const char *session_name)
+                  const char *session_name, Conf *session_conf)
 {
-    sg_open(parent, be, true, tab_label, session_name);
+    sg_open(parent, be, true, tab_label, session_name, session_conf);
 }

@@ -104,18 +104,18 @@ strbuf *read_expanded_folders(void);
 void write_expanded_folders(strbuf *data);
 
 /*
- * The directory bookmarks of the file-transfer window, kept per saved
- * session. Each session has its own lists for the local pane and for
- * the remote one.
- *
- * read returns that session's entries as NUL-terminated strings, each
- * prefixed with 'L' or 'R' to say which pane it belongs to - or NULL if
- * the session has none. The caller frees what it gets back. write
- * replaces that session's entries with the given ones (in the same
- * form) and leaves every other session's alone.
+ * The file-transfer window's directory bookmarks are stored per saved
+ * session in that session's configuration (CONF_sftp_bookmarks_l for the
+ * local pane, CONF_sftp_bookmarks_r for the remote one), as a single
+ * string holding a run of records separated by ',', each record being a
+ * percent-encoded directory. These two helpers convert between that
+ * string and an array of paths. decode allocates fresh strings and array
+ * (free with sfree); encode returns a fresh string (free with sfree).
+ * The array pointer may be returned as NULL with a count of 0 when there
+ * are no bookmarks.
  */
-strbuf *read_sftp_bookmarks(const char *session);
-void write_sftp_bookmarks(const char *session, strbuf *entries);
+char *sftp_bookmarks_encode(char **paths, int npaths);
+void sftp_bookmarks_decode(const char *value, char ***paths, int *npaths);
 
 /*
  * The quick input items: predefined snippets offered by the title bar's

@@ -24,9 +24,9 @@
  * existing connection.
  */
 void sftp_gui_open(HWND parent, Backend *be, const wchar_t *tab_label,
-                   const char *session_name);
+                   const char *session_name, Conf *session_conf);
 void scp_gui_open(HWND parent, Backend *be, const wchar_t *tab_label,
-                  const char *session_name);
+                  const char *session_name, Conf *session_conf);
 
 /*
  * Whether the main-window file transfer partition is on show, and the
@@ -48,7 +48,7 @@ void sftpgui_panel_set_width(int width);
  */
 void sftpgui_frame_layout(HWND parent, Backend *active_be, bool supported,
                           const wchar_t *tab_label, const char *session_name,
-                          const RECT *rc);
+                          Conf *session_conf, const RECT *rc);
 
 /*
  * Destroy the transfer connection page belonging to 'be', if any.

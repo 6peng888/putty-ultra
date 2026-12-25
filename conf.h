@@ -1326,3 +1326,29 @@ CONF_OPTION(quick_input,
     DEFAULT_STR(""),
     SAVE_KEYWORD("QuickInput"),
 )
+
+CONF_OPTION(sftp_bookmarks_l,
+    /*
+     * The session-specific local-pane file-transfer path bookmarks, as
+     * a single encoded string (see sftp_bookmarks_encode in storage.c
+     * for the format). Part of the saved session data, so they are
+     * stored in the session's configuration file and removed along
+     * with it.
+     */
+    VALUE_TYPE(STR),
+    DEFAULT_STR(""),
+    SAVE_KEYWORD("SftpBookmarksL"),
+)
+
+CONF_OPTION(sftp_bookmarks_r,
+    /*
+     * The session-specific remote-pane file-transfer path bookmarks, as
+     * a single encoded string (see sftp_bookmarks_encode in storage.c
+     * for the format). Part of the saved session data, so they are
+     * stored in the session's configuration file and removed along
+     * with it.
+     */
+    VALUE_TYPE(STR),
+    DEFAULT_STR(""),
+    SAVE_KEYWORD("SftpBookmarksR"),
+)

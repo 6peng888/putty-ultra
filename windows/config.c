@@ -297,6 +297,269 @@ static void variable_pitch_handler(dlgcontrol *ctrl, dlgparam *dlg,
     }
 }
 
+/*
+ * The File Transfer bookmarks. Each saved session keeps its own lists of
+ * directory bookmarks for the file-transfer panel's local and remote
+ * panes; each pane has a page of its own under the File Transfer branch.
+ * The lists live in the session's config (CONF_sftp_bookmarks_l for the
+ * local pane, CONF_sftp_bookmarks_r for the remote one), each as a single
+ * encoded string (see sftp_bookmarks_encode in storage.c), so they load
+ * and save with the rest of the profile's settings. When no session is
+ * chosen (the unnamed default) the pages are empty and do nothing.
+ */
+struct bmkpanel_data {
+    Conf *conf;                        /* the configuration being edited */
+    bool local;                        /* this page's pane: local or remote */
+    int key;                           /* this pane's Conf option */
+    dlgcontrol *listbox;
+    dlgcontrol *pathbox;
+    dlgcontrol *newbutton;
+    dlgcontrol *savebutton;
+    dlgcontrol *delbutton;
+    char **paths;                      /* one directory per entry */
+    int count;
+    int selected;                      /* entry being edited, or -1 */
+};
+
+static void bmkpanel_clear_items(struct bmkpanel_data *bp)
+{
+    for (int i = 0; i < bp->count; i++)
+        sfree(bp->paths[i]);
+    sfree(bp->paths);
+    bp->paths = NULL;
+    bp->count = 0;
+}
+
+static void bmkpanel_freefn(void *vdata)
+{
+    struct bmkpanel_data *bp = (struct bmkpanel_data *)vdata;
+
+    bmkpanel_clear_items(bp);
+}
+
+/* Read this page's pane's bookmarks out of the Conf into the list. */
+static void bmkpanel_reload(struct bmkpanel_data *bp)
+{
+    char **paths = NULL;
+    int npaths = 0;
+
+    bmkpanel_clear_items(bp);
+    bp->selected = -1;
+
+    if (!bp->conf)
+        return;
+
+    sftp_bookmarks_decode(conf_get_str(bp->conf, bp->key), &paths, &npaths);
+    for (int i = 0; i < npaths; i++) {
+        bp->paths = sresize(bp->paths, bp->count + 1, char *);
+        bp->paths[bp->count++] = paths[i];
+    }
+    sfree(paths);
+}
+
+/* Write this page's list back into the Conf, leaving the other pane's
+ * bookmarks as they were. */
+static void bmkpanel_store(struct bmkpanel_data *bp)
+{
+    char *value;
+
+    if (!bp->conf)
+        return;
+
+    value = sftp_bookmarks_encode(bp->paths, bp->count);
+    conf_set_str(bp->conf, bp->key, value);
+    sfree(value);
+}
+
+/* Show the entry list, selecting entry `select' (or none if negative). */
+static void bmkpanel_fill(struct bmkpanel_data *bp, dlgparam *dlg, int select)
+{
+    dlg_update_start(bp->listbox, dlg);
+    dlg_listbox_clear(bp->listbox, dlg);
+    for (int i = 0; i < bp->count; i++)
+        dlg_listbox_addwithid(bp->listbox, dlg, bp->paths[i], i);
+    if (select >= 0 && select < bp->count)
+        dlg_listbox_select(bp->listbox, dlg, select);
+    dlg_update_done(bp->listbox, dlg);
+}
+
+/* Put entry `idx' (or nothing) into the edit box. */
+static void bmkpanel_edit_item(struct bmkpanel_data *bp, dlgparam *dlg, int idx)
+{
+    bp->selected = idx;
+    if (idx >= 0 && idx < bp->count)
+        dlg_editbox_set(bp->pathbox, dlg, bp->paths[idx]);
+    else
+        dlg_editbox_set(bp->pathbox, dlg, "");
+}
+
+static void bmkpanel_handler(dlgcontrol *ctrl, dlgparam *dlg,
+                             void *data, int event)
+{
+    struct bmkpanel_data *bp = (struct bmkpanel_data *)ctrl->context.p;
+
+    bp->conf = (Conf *)data;
+
+    if (event == EVENT_REFRESH) {
+        if (ctrl == bp->listbox) {
+            bmkpanel_reload(bp);
+            bmkpanel_fill(bp, dlg, -1);
+            bmkpanel_edit_item(bp, dlg, -1);
+        }
+    } else if (event == EVENT_SELCHANGE) {
+        if (ctrl == bp->listbox) {
+            int sel = dlg_listbox_index(ctrl, dlg);
+
+            if (sel >= 0)
+                bmkpanel_edit_item(bp, dlg, dlg_listbox_getid(ctrl, dlg, sel));
+        }
+    } else if (event == EVENT_VALCHANGE) {
+        /* The list was just reordered, by dragging a row. Rebuild the
+         * array to match the list's new order, then save. */
+        if (ctrl == bp->listbox) {
+            int n = bp->count;
+            char **paths = snewn(n, char *);
+
+            for (int i = 0; i < n; i++) {
+                int old = dlg_listbox_getid(ctrl, dlg, i);
+                bool ok = (old >= 0 && old < n);
+
+                paths[i] = ok ? bp->paths[old] : dupstr("");
+            }
+            sfree(bp->paths);
+            bp->paths = paths;
+
+            bmkpanel_store(bp);
+
+            {
+                int sel = dlg_listbox_index(ctrl, dlg);
+
+                bp->selected = (sel >= 0) ?
+                    dlg_listbox_getid(ctrl, dlg, sel) : -1;
+            }
+        }
+    } else if (event == EVENT_ACTION) {
+        if (ctrl == bp->newbutton) {
+            bmkpanel_edit_item(bp, dlg, -1);
+        } else if (ctrl == bp->savebutton) {
+            char *path = dlg_editbox_get(bp->pathbox, dlg);
+            int sel = dlg_listbox_index(bp->listbox, dlg);
+            int idx = (sel >= 0) ?
+                dlg_listbox_getid(bp->listbox, dlg, sel) : -1;
+
+            if (!path[0]) {
+                dlg_error_msg(dlg, "Please enter a directory to bookmark.");
+            } else if (idx >= 0 && idx < bp->count) {
+                sfree(bp->paths[idx]);
+                bp->paths[idx] = path;
+                path = NULL;
+                bmkpanel_store(bp);
+                bmkpanel_fill(bp, dlg, idx);
+                bp->selected = idx;
+            } else if (bp->count < 99) {
+                int i = bp->count;
+
+                bp->paths = sresize(bp->paths, bp->count + 1, char *);
+                bp->paths[i] = path;
+                path = NULL;
+                bp->count++;
+                bp->selected = i;
+                bmkpanel_store(bp);
+                bmkpanel_fill(bp, dlg, i);
+            } else {
+                dlg_error_msg(dlg, "No room for another bookmark.");
+            }
+            sfree(path);
+        }
+    }
+}
+
+static void bmk_delete_handler(dlgcontrol *ctrl, dlgparam *dlg,
+                               void *data, int event)
+{
+    struct bmkpanel_data *bp = (struct bmkpanel_data *)ctrl->context.p;
+
+    bp->conf = (Conf *)data;
+
+    if (event == EVENT_ACTION) {
+        int sel = dlg_listbox_index(bp->listbox, dlg);
+        int i = (sel >= 0) ? dlg_listbox_getid(bp->listbox, dlg, sel) : -1;
+
+        if (i < 0) {
+            dlg_beep(dlg);
+        } else {
+            sfree(bp->paths[i]);
+            for (; i + 1 < bp->count; i++)
+                bp->paths[i] = bp->paths[i + 1];
+            bp->count--;
+            bmkpanel_store(bp);
+            bmkpanel_fill(bp, dlg, -1);
+            bp->selected = -1;
+        }
+    }
+}
+
+/*
+ * Build one pane's bookmark page: the list across the full width (a drag
+ * list, so its rows can be reordered by dragging), then the path field,
+ * then the buttons along the bottom. `path' is the controlset path, whose
+ * last element is also the tree label; `name' keys the controlset; `key'
+ * is the Conf option this pane's list is stored in.
+ */
+static void bmkpanel_build(struct controlbox *b, const char *path,
+                           const char *name, int key, bool local)
+{
+    struct bmkpanel_data *bp = (struct bmkpanel_data *)
+        ctrl_alloc_with_free(b, sizeof(struct bmkpanel_data), bmkpanel_freefn);
+    struct controlset *s;
+    dlgcontrol *c;
+
+    bp->conf = NULL;
+    bp->local = local;
+    bp->key = key;
+    bp->listbox = NULL;
+    bp->pathbox = NULL;
+    bp->newbutton = NULL;
+    bp->savebutton = NULL;
+    bp->delbutton = NULL;
+    bp->paths = NULL;
+    bp->count = 0;
+    bp->selected = -1;
+
+    s = ctrl_getset(b, path, name, NULL);
+
+    c = ctrl_draglist(s, "Bookmarks (drag to reorder):", NO_SHORTCUT,
+                      HELPCTX(no_help), bmkpanel_handler, P(bp));
+    c->column = 0;
+    c->listbox.height = 10;
+    c->listbox.nobuttons = true;   /* reordered by dragging */
+    bp->listbox = c;
+
+    ctrl_text(s, "Path:", HELPCTX(no_help));
+    c = ctrl_editbox(s, NULL, NO_SHORTCUT, 100, HELPCTX(no_help),
+                     bmkpanel_handler, P(bp), P(NULL));
+    bp->pathbox = c;
+
+    ctrl_columns(s, 3, 33, 34, 33);
+
+    c = ctrl_pushbutton(s, "New", NO_SHORTCUT, HELPCTX(no_help),
+                        bmkpanel_handler, P(bp));
+    c->column = 0;
+    bp->newbutton = c;
+
+    c = ctrl_pushbutton(s, "Modify", NO_SHORTCUT, HELPCTX(no_help),
+                        bmkpanel_handler, P(bp));
+    c->column = 1;
+    bp->savebutton = c;
+
+    c = ctrl_pushbutton(s, "Delete", NO_SHORTCUT, HELPCTX(no_help),
+                        bmk_delete_handler, P(bp));
+    c->column = 2;
+    bp->delbutton = c;
+
+    ctrl_columns(s, 1, 100);
+}
+
 void win_setup_config_box(struct controlbox *b, HWND *hwndp, bool has_help,
                           bool midsession, int protocol)
 {
@@ -707,4 +970,20 @@ void win_setup_config_box(struct controlbox *b, HWND *hwndp, bool has_help,
 
         ctrl_columns(s, 1, 100);
     }
+
+    /*
+     * The File Transfer bookmarks. The paths are the ones the
+     * file-transfer panel saves for the saved session currently chosen
+     * in the Sessions page; like the quick input items they live in that
+     * session's own configuration, so they are edited here directly
+     * rather than through a Conf setting. The branch has a page per
+     * pane, so the local and remote bookmarks are shown separately. When
+     * no session is chosen (the unnamed default), the pages are empty
+     * and do nothing.
+     */
+    ctrl_settitle(b, "File Transfer", "File Transfer");
+    bmkpanel_build(b, "File Transfer/Local bookmarks", "local",
+                   CONF_sftp_bookmarks_l, true);
+    bmkpanel_build(b, "File Transfer/Remote bookmarks", "remote",
+                   CONF_sftp_bookmarks_r, false);
 }

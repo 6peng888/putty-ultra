@@ -5190,6 +5190,7 @@ static void tab_relayout(void)
         bool supported = false;
         const wchar_t *label = NULL;
         const char *sessname = NULL;
+        Conf *sessconf = NULL;
         wchar_t labelbuf[1024];
         int panel_w = frame_side_panel_width(&fr);
 
@@ -5201,6 +5202,7 @@ static void tab_relayout(void)
             tab_label(tab_active, labelbuf, lenof(labelbuf));
             label = labelbuf;
             sessname = aw->sessname;
+            sessconf = aw->conf;
             if (aw->backend && aw->backend->vt->protocol == PROT_SSH) {
                 active_be = aw->backend;
                 supported = true;
@@ -5209,7 +5211,7 @@ static void tab_relayout(void)
 
         if (g_tunnel_visible) {
             sftpgui_frame_layout(tab_frame_hwnd, active_be, supported,
-                                 label, sessname, NULL);
+                                 label, sessname, sessconf, NULL);
             if (panel_w > 0) {
                 RECT pr;
 
@@ -5235,10 +5237,10 @@ static void tab_relayout(void)
                 if (pr.bottom < pr.top)
                     pr.bottom = pr.top;
                 sftpgui_frame_layout(tab_frame_hwnd, active_be, supported,
-                                     label, sessname, &pr);
+                                     label, sessname, sessconf, &pr);
             } else {
                 sftpgui_frame_layout(tab_frame_hwnd, active_be, supported,
-                                     label, sessname, NULL);
+                                     label, sessname, sessconf, NULL);
             }
         }
     }

@@ -7,21 +7,23 @@
 #include "sftpgui.h"
 
 void sftp_gui_open(HWND parent, Backend *be, const wchar_t *tab_label,
-                   const char *session_name)
+                   const char *session_name, Conf *session_conf)
 {
     (void)parent;
     (void)be;
     (void)tab_label;
     (void)session_name;
+    (void)session_conf;
 }
 
 void scp_gui_open(HWND parent, Backend *be, const wchar_t *tab_label,
-                  const char *session_name)
+                  const char *session_name, Conf *session_conf)
 {
     (void)parent;
     (void)be;
     (void)tab_label;
     (void)session_name;
+    (void)session_conf;
 }
 
 void sftpgui_tab_label_changed(Backend *be, const wchar_t *tab_label)
@@ -52,13 +54,14 @@ void sftpgui_panel_set_width(int width)
 
 void sftpgui_frame_layout(HWND parent, Backend *active_be, bool supported,
                           const wchar_t *tab_label, const char *session_name,
-                          const RECT *rc)
+                          Conf *session_conf, const RECT *rc)
 {
     (void)parent;
     (void)active_be;
     (void)supported;
     (void)tab_label;
     (void)session_name;
+    (void)session_conf;
     (void)rc;
 }
 
