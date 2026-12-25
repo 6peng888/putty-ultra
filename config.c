@@ -1387,9 +1387,14 @@ static void sessionsaver_handler(dlgcontrol *ctrl, dlgparam *dlg,
          * in the list, without changing which folder it lives in. The
          * front end has already recorded the new order, so all that has
          * to happen here is for the list to be rebuilt in it.
+         *
+         * Use sessionsaver_refresh_list() rather than dlg_refresh(): the
+         * list's EVENT_REFRESH handler leaves an already-built list alone
+         * unless force_list_refresh is set, which is what that helper
+         * does.
          */
         if (ctrl == ssd->listbox)
-            dlg_refresh(ctrl, dlg);
+            sessionsaver_refresh_list(ssd, dlg);
     }
 }
 
