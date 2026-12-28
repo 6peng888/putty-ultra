@@ -220,6 +220,7 @@ static void frame_pane_focused(WinGuiSeat *wgs);
 static void save_frame_placement(void);
 static void wgs_cleanup(WinGuiSeat *wgs);
 static void quick_panel_update_enabled(void);
+static bool quick_panel_active_disconnected(void);
 static void frame_default_size(int *width, int *height);
 static int tab_row_height(void);
 
@@ -2069,6 +2070,7 @@ struct quick_row {
     bool combo_shown;              /* is the drop-down up just now? */
     RECT label_rect;               /* where the caption goes */
     int items_enabled;             /* -1 until first applied */
+    int edit_enabled;              /* -1 until first applied */
 };
 
 static struct quick_row g_quick_rows[2];
@@ -2077,6 +2079,7 @@ static struct quick_row g_quick_rows[2];
 static bool g_quick_inited = false;
 static int g_quick_h = 0;             /* height both rows take together */
 static int g_quick_glob_h = 0;        /* height of the lower (global) row */
+static int g_quick_disabled = -1;     /* active session disconnected? */
 
 static void quick_row_init(struct quick_row *r)
 {
@@ -2095,6 +2098,7 @@ static void quick_row_init(struct quick_row *r)
     r->edit_btn = NULL;
     r->combo = NULL;
     r->items_enabled = -1;
+    r->edit_enabled = -1;
     SetRectEmpty(&r->label_rect);
 }
 
@@ -2336,6 +2340,8 @@ static void quick_input_apply(const char *text)
 
     if (!text || !*text || !tab_frame_hwnd)
         return;
+    if (quick_panel_active_disconnected())
+        return;
 
     /*
      * Where the text goes is where the keyboard was before the user
@@ -2361,7 +2367,7 @@ static void quick_input_apply(const char *text)
             w = tab_list[i];
     if (!w && tab_active >= 0 && tab_active < tab_count)
         w = tab_list[tab_active];
-    if (!w || !w->term || !w->backend)
+    if (!w || !w->term || !w->backend || w->session_closed)
         return;
 
     /*
@@ -2415,18 +2421,54 @@ static bool quick_panel_focus_ok(void)
 }
 
 /*
+ * True if the active tab's session is disconnected and cannot accept
+ * input. With no active tab at all this returns false: the session row is
+ * hidden then, while the shared row remains usable.
+ */
+static bool quick_panel_active_disconnected(void)
+{
+    WinGuiSeat *w;
+
+    if (tab_active < 0 || tab_active >= tab_count || !tab_list[tab_active])
+        return false;
+    w = tab_list[tab_active];
+    return !w->backend || w->session_closed;
+}
+
+/*
  * Enable the quick input item buttons and drop-down only while the
  * keyboard focus is in a session terminal or the batch input box.
- * The "Edit..." button is deliberately left alone.
+ * The "Edit..." buttons are normally left enabled, but when the active
+ * session is disconnected every control in both rows - including the
+ * edit buttons - is greyed out and unusable.
  */
 static void quick_panel_update_enabled(void)
 {
-    bool ok = quick_panel_focus_ok();
+    bool disconnected = quick_panel_active_disconnected();
+    bool ok = !disconnected && quick_panel_focus_ok();
     int want = ok ? 1 : 0;
+    int edit_want = disconnected ? 0 : 1;
+
+    if (g_quick_disabled != (disconnected ? 1 : 0)) {
+        g_quick_disabled = disconnected ? 1 : 0;
+        if (tab_frame_hwnd) {
+            for (int r = 0; r < 2; r++) {
+                struct quick_row *row = &g_quick_rows[r];
+
+                if (row->height > 0 && !IsRectEmpty(&row->label_rect))
+                    InvalidateRect(tab_frame_hwnd, &row->label_rect, FALSE);
+            }
+        }
+    }
 
     for (int r = 0; r < 2; r++) {
         struct quick_row *row = &g_quick_rows[r];
 
+        if (row->edit_enabled != edit_want) {
+            row->edit_enabled = edit_want;
+            if (row->edit_btn && IsWindow(row->edit_btn))
+                EnableWindow(row->edit_btn, edit_want);
+        }
         if (row->items_enabled == want)
             continue;
         row->items_enabled = want;
@@ -2752,6 +2794,7 @@ static int quick_row_layout(struct quick_row *row, int x0, int cw, int bottom)
 static void quick_panel_layout(int x0, int cw, int ch)
 {
     bool show = conf_get_bool(main_prefs(), CONF_pref_quick_input_show);
+    bool have_session;
     const char *active_sess;
     Conf *session_conf;
     int ses_h, glob_h;
@@ -2773,14 +2816,14 @@ static void quick_panel_layout(int x0, int cw, int ch)
     /*
      * The session row follows the active tab: its items come out of that
      * session's own config (CONF_quick_input). When the tab or its config
-     * changes, the row is re-read.
+     * changes, the row is re-read. With no usable active tab there is no
+     * session to offer items for, so the whole session row stays hidden
+     * (no caption, items or edit button).
      */
-    active_sess = (tab_active >= 0 && tab_active < tab_count &&
-                   tab_list[tab_active]) ?
-        tab_list[tab_active]->sessname : NULL;
-    session_conf = (tab_active >= 0 && tab_active < tab_count &&
-                    tab_list[tab_active]) ?
-        tab_list[tab_active]->conf : NULL;
+    have_session = (tab_active >= 0 && tab_active < tab_count &&
+                    tab_list[tab_active] != NULL);
+    active_sess = have_session ? tab_list[tab_active]->sessname : NULL;
+    session_conf = have_session ? tab_list[tab_active]->conf : NULL;
     if ((active_sess != g_quick_session.sessname &&
          (active_sess == NULL || g_quick_session.sessname == NULL ||
           strcmp(active_sess, g_quick_session.sessname))) ||
@@ -2810,8 +2853,14 @@ static void quick_panel_layout(int x0, int cw, int ch)
     /* The global row is the lower one, against the frame's bottom edge. */
     glob_h = quick_row_layout(&g_quick_global, x0, cw, ch);
 
-    /* The session row sits directly above it. */
-    ses_h = quick_row_layout(&g_quick_session, x0, cw, ch - glob_h);
+    /* The session row sits directly above it, unless the active tab is
+     * unavailable (e.g. all tabs closed); then it is hidden entirely. */
+    if (have_session) {
+        ses_h = quick_row_layout(&g_quick_session, x0, cw, ch - glob_h);
+    } else {
+        quick_row_hide(&g_quick_session);
+        ses_h = 0;
+    }
 
     g_quick_h = glob_h + ses_h;
     g_quick_glob_h = glob_h;
@@ -2832,7 +2881,8 @@ static void quick_row_paint(struct quick_row *row, HDC hdc)
 
     oldf = SelectObject(hdc, tab_label_font());
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, GetSysColor(COLOR_BTNTEXT));
+    SetTextColor(hdc, GetSysColor(g_quick_disabled == 1 ?
+                                  COLOR_GRAYTEXT : COLOR_BTNTEXT));
     DrawTextW(hdc, caption, -1, &row->label_rect,
               DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     SelectObject(hdc, oldf);
