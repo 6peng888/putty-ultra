@@ -254,3 +254,29 @@ target_link_libraries(test_terminal
   guiterminal settings eventloop utils ${platform_libraries})
 
 add_sources_from_current_dir(test_conf no-jump-list.c handle-wait.c)
+
+# Package the Windows release binaries and the Chinese translation file
+# into v<PATCH_VERSION>.tar.gz in the build directory. PATCH_VERSION
+# comes from putty-ultra.cfg (parsed in cmake/patchinfo.cmake).
+if(PATCH_VERSION STREQUAL "")
+  message(FATAL_ERROR "PATCH_VERSION is not set in putty-ultra.cfg")
+endif()
+set(RELEASE_ARCHIVE "${CMAKE_BINARY_DIR}/v${PATCH_VERSION}.tar.gz")
+set(RELEASE_FILES
+  pageant.exe
+  plink.exe
+  pscp.exe
+  psftp.exe
+  putty.exe
+  puttygen.exe
+  putty-i18n-zh_CN.txt
+  putty-password.exe
+  puttytel.exe)
+add_custom_target(release
+  COMMAND ${CMAKE_COMMAND} -E tar czf
+          "${RELEASE_ARCHIVE}" ${RELEASE_FILES}
+  WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+  COMMENT "Packaging v${PATCH_VERSION}.tar.gz"
+  VERBATIM)
+add_dependencies(release
+  pageant plink pscp psftp putty puttygen putty-i18n putty-password puttytel)
