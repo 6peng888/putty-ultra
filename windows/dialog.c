@@ -847,7 +847,8 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
 
       case WM_NOTIFY:
         if (LOWORD(wParam) == IDCX_TREEVIEW &&
-            ((LPNMHDR) lParam)->code == TVN_SELCHANGED) {
+            (((LPNMHDR) lParam)->code == TVN_SELCHANGEDA ||
+             ((LPNMHDR) lParam)->code == TVN_SELCHANGEDW)) {
             /*
              * Selection-change events on the treeview cause us to do
              * a flurry of control deletion and creation - but only

@@ -3867,7 +3867,8 @@ bool winctrl_handle_notify(struct dlgparam *dp, WPARAM wParam, LPARAM lParam)
         }
         break;
 
-      case TVN_SELCHANGED:
+      case TVN_SELCHANGEDA:
+      case TVN_SELCHANGEDW:
         /*
          * Changes caused by our own rebuilding or programmatic
          * selection (e.g. while the user types a session name) are
@@ -3887,7 +3888,8 @@ bool winctrl_handle_notify(struct dlgparam *dp, WPARAM wParam, LPARAM lParam)
         }
         break;
 
-      case TVN_BEGINDRAG: {
+      case TVN_BEGINDRAGA:
+      case TVN_BEGINDRAGW: {
         /*
          * The user has started to drag an item. Take the mouse capture
          * and keep track of where it goes; see treebox_drag_drop(),
@@ -3906,7 +3908,8 @@ bool winctrl_handle_notify(struct dlgparam *dp, WPARAM wParam, LPARAM lParam)
          */
         return treebox_context_menu(dp, ctrl, nh->hwndFrom);
 
-      case TVN_ITEMEXPANDED: {
+      case TVN_ITEMEXPANDEDA:
+      case TVN_ITEMEXPANDEDW: {
         /*
          * A folder has been opened or shut: remember that, so that it
          * stays that way when the list is rebuilt.
