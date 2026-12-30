@@ -3889,8 +3889,8 @@ static void open_quick_input_dialog(HWND owner, struct quick_row *row)
     quick_inputs_load(row);
     EnableWindow(owner, 0);
     ShinyModalPumpBegin();
-    DialogBoxParam(hinst, MAKEINTRESOURCE(IDD_QUICKBOX), owner,
-                   QuickEditProc, (LPARAM)row);
+    DialogBoxParamW(hinst, MAKEINTRESOURCEW(IDD_QUICKBOX), owner,
+                    QuickEditProc, (LPARAM)row);
     ShinyModalPumpEnd();
     EnableWindow(owner, 1);
     SetActiveWindow(owner);
@@ -5226,8 +5226,8 @@ static void open_split_dialog(bool horizontal)
 
     EnableWindow(tab_frame_hwnd, 0);
     ShinyModalPumpBegin();
-    DialogBox(hinst, MAKEINTRESOURCE(IDD_SPLITBOX), tab_frame_hwnd,
-              SplitSelProc);
+    DialogBoxW(hinst, MAKEINTRESOURCEW(IDD_SPLITBOX), tab_frame_hwnd,
+               SplitSelProc);
     ShinyModalPumpEnd();
     EnableWindow(tab_frame_hwnd, 1);
     SetActiveWindow(tab_frame_hwnd);

@@ -91,9 +91,24 @@ int ShinyDialogBox(HINSTANCE hinst, LPCTSTR tmpl, const char *winclass,
      * name to match their template resource via the 'winclass'
      * parameter.
      */
-    WNDCLASS wc;
+    /*
+     * Register the class as a Unicode class and create the dialog with
+     * CreateDialogW, so that the window itself is a Unicode window.
+     * The dialog owners set their translated titles with
+     * SetWindowTextW; on an ANSI window that has to round-trip the
+     * title through the system code page, which truncates it to a
+     * single character on Windows configured to use UTF-8 as the ANSI
+     * code page. A Unicode window stores the UTF-16 title directly.
+     */
+    wchar_t wclass[64];
+    size_t i;
+    for (i = 0; winclass[i] && i + 1 < lenof(wclass); i++)
+        wclass[i] = (wchar_t)(unsigned char)winclass[i];
+    wclass[i] = L'\0';
+
+    WNDCLASSW wc;
     wc.style = CS_DBLCLKS | CS_SAVEBITS | CS_BYTEALIGNWINDOW;
-    wc.lpfnWndProc = DefDlgProc;
+    wc.lpfnWndProc = DefDlgProcW;
     wc.cbClsExtra = 0;
     wc.cbWndExtra = DLGWINDOWEXTRA + sizeof(LONG_PTR);
     wc.hInstance = hinst;
@@ -101,8 +116,8 @@ int ShinyDialogBox(HINSTANCE hinst, LPCTSTR tmpl, const char *winclass,
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     wc.hbrBackground = (HBRUSH) (COLOR_BACKGROUND +1);
     wc.lpszMenuName = NULL;
-    wc.lpszClassName = winclass;
-    RegisterClass(&wc);
+    wc.lpszClassName = wclass;
+    RegisterClassW(&wc);
 
     struct ShinyDialogBoxState state[1];
     state->ended = false;
@@ -110,7 +125,9 @@ int ShinyDialogBox(HINSTANCE hinst, LPCTSTR tmpl, const char *winclass,
     state->ctx = ctx;
 
     sdb_tempstate = state;
-    HWND hwnd = CreateDialog(hinst, tmpl, hwndparent, ShinyRealDlgProc);
+    /* All callers pass a resource id via MAKEINTRESOURCE. */
+    HWND hwnd = CreateDialogW(hinst, (LPCWSTR)tmpl, hwndparent,
+                              ShinyRealDlgProc);
     SetWindowLongPtr(hwnd, DLGWINDOWEXTRA, (LONG_PTR)state);
     sdb_tempstate = NULL;
 
